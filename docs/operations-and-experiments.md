@@ -189,7 +189,7 @@ and `interestBuildingYields`. Native calls remain indivisible; the unchanged
 
 `MLOG_WORLD_VIEWPORT_SYNC=experimental` enables C + stagger + four far buckets.
 The owned `out/_world/snapshot-profile.json` can select the same profile using
-`{"mode":"experimental","eventPath":"/opt/mlogent/out/_world/aoi-fallback.json"}`.
+`{"mode":"experimental"}`.
 This file is read by each fresh world daemon, including wakes of an already
 running sleep supervisor; it overrides the supervisor's inherited mode. Delete
 it or set `mode` to `native` to opt out. The deployment drop-in
@@ -206,11 +206,15 @@ observed seconds or below 64 MiB immediately triggers fallback; JVM swap above
 unchanged. Player/entity/building count bounds and the 2-ms building soft slice
 are unchanged. Native calls still cannot be preempted by these checks.
 
-`world_traffic.py --incident-dir ... --event-file ... --sample-seconds 1` stores
+`world_traffic.py --incident-dir ... --sample-seconds 1` stores
 normal traffic/resources only in a bounded 90-second memory ring. A background
 worker polls aggregate game state and Linux process/thread counters every five
 seconds through an explicit existing handshake, never through a wake request.
 It does not block raw-packet accounting if the game control socket times out.
+The AOI failure callback publishes its fallback event in memory; the collector
+observes and persists that incident off the game thread. It does not synchronously
+write a marker file from the Mindustry update callback. `--event-file` remains
+available for externally produced or legacy markers.
 Only a safety fallback creates a persistent case: the preceding 90 seconds,
 the reason/stage/memory/counters and the following 30 seconds. Expected PvP,
 full-view and building-capacity delegation are not safety incidents. Repeated

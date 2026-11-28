@@ -167,12 +167,9 @@ INSTALL_JS = r"""
    workMaxMs:policy.interestWorkMaxMs,slowCount:policy.interestSlowCount,
    phases:policy.interestPhaseTicks,buckets:policy.interestFarBucketRounds};
   policy.interestLastFallbackEvent=event;
-  if(policy.interestEventPath)try{
-   var tmp=String(policy.interestEventPath)+'.tmp',writer=new java.io.FileWriter(tmp,false);
-   try{writer.write(JSON.stringify(event));}finally{writer.close();}
-   if(!new java.io.File(tmp).renameTo(new java.io.File(String(policy.interestEventPath))))
-    throw new Error('Cannot publish fallback marker');
-  }catch(recordError){policy.interestRecorderError=String(recordError);}
+  // This callback runs on the game thread. Do not synchronously touch disk
+  // while handling an AOI failure; world_traffic reads this in-memory event
+  // from STATE_JS and persists its own incident window off-thread.
   original.snapshotSyncTime=0;policy.interestEnabled=false;
   policy.interestError=String(error);policy.interestFallbackReason=String(error);
   if(policy.restoreOriginal)policy.restoreOriginal();
