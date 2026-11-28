@@ -16,6 +16,7 @@ probes = ["psutil>=5.9"]
 mlogent-ops-traffic = "mlogent_ops.world_traffic:main"
 mlogent-ops-pressure = "mlogent_ops.world_interest_diagnostics:main"
 mlogent-ops-snapshot-probe = "mlogent_ops.world_snapshot_diagnostics:main"
+mlogent-ops-script-compile = "mlogent_ops.world_script_compile:main"
 
 [tool.setuptools.packages.find]
 include = ["mlogent_ops*"]

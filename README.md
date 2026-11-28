@@ -20,6 +20,7 @@ Mlogent 的独立服务器维护项目。管理同步策略、性能实验、部
 python -m pip install -e D:\Develop\Mlogent-Ops
 $env:MLOGENT_ROOT = 'D:\Develop\MlogAgent'
 python -m mlogent_ops.world_traffic --help
+mlogent-ops-script-compile --help
 python tools/check.py
 ```
 
