@@ -1,12 +1,45 @@
 """Bounded cooperative-build request heuristic; challenge before kicking."""
 
-INSTALL_JS = r"""
+POLY_INSTALL_JS = r"""
 (function(){
  var mlogentPolyRootRef=this,mlogentPolyPolicyRef=this._mcpSnapshotPolicy;
- mlogentPolyPolicyRef.polyEnabled=false;mlogentPolyPolicyRef.polyWindowMs=60000;mlogentPolyPolicyRef.polyThreshold=5;mlogentPolyPolicyRef.polyAnswerMs=30000;
- mlogentPolyPolicyRef.polyGraceMs=300000;mlogentPolyPolicyRef.polyStates={};mlogentPolyPolicyRef.polyTargets={};mlogentPolyPolicyRef.polySlots=[];mlogentPolyPolicyRef.polySlotIndex={};mlogentPolyPolicyRef.polyCursor=0;
- mlogentPolyPolicyRef.polyError=null;mlogentPolyPolicyRef.polyStats={overlaps:0,challenges:0,passed:0,kicked:0,menuErrors:0};
+ if(typeof mlogentPolyPolicyRef.polyEnabled!=='boolean')mlogentPolyPolicyRef.polyEnabled=false;
+ mlogentPolyPolicyRef.polyWindowMs=60000;mlogentPolyPolicyRef.polyThreshold=5;mlogentPolyPolicyRef.polyAnswerMs=30000;
+ mlogentPolyPolicyRef.polyGraceMs=300000;mlogentPolyPolicyRef.polyStates=mlogentPolyPolicyRef.polyStates||{};mlogentPolyPolicyRef.polyTargets=mlogentPolyPolicyRef.polyTargets||{};mlogentPolyPolicyRef.polySlots=mlogentPolyPolicyRef.polySlots||[];mlogentPolyPolicyRef.polySlotIndex=mlogentPolyPolicyRef.polySlotIndex||{};mlogentPolyPolicyRef.polyCursor=mlogentPolyPolicyRef.polyCursor||0;
+ mlogentPolyPolicyRef.polyRebuilds=mlogentPolyPolicyRef.polyRebuilds||{};mlogentPolyPolicyRef.polyRebuildSlots=mlogentPolyPolicyRef.polyRebuildSlots||[];mlogentPolyPolicyRef.polyRebuildCursor=mlogentPolyPolicyRef.polyRebuildCursor||0;
+ if(mlogentPolyPolicyRef.polyError===undefined)mlogentPolyPolicyRef.polyError=null;
+ if(!mlogentPolyPolicyRef.polyStats)mlogentPolyPolicyRef.polyStats={overlaps:0,challenges:0,passed:0,kicked:0,menuErrors:0};
+ if(mlogentPolyPolicyRef.polyStats.rebuildsSuppressed===undefined)mlogentPolyPolicyRef.polyStats.rebuildsSuppressed=0;
  mlogentPolyPolicyRef.polyAvailable=function(){return mlogentPolyPolicyRef.polyEnabled;};
+ mlogentPolyPolicyRef.polyClearTile=function(tile){
+  if(!tile)return;
+  var pos=String(tile.pos());
+  for(var i=0;i<mlogentPolyPolicyRef.polySlots.length;i++){
+   var key=mlogentPolyPolicyRef.polySlots[i],target=mlogentPolyPolicyRef.polyTargets[key],targetPos=target&&target.pos;
+   if(targetPos===undefined){var first=String(key).indexOf(':'),second=String(key).indexOf(':',first+1);targetPos=first>=0&&second>first?String(key).substring(first+1,second):null;}
+   if(String(targetPos)===pos)delete mlogentPolyPolicyRef.polyTargets[key];
+  }
+  for(var owner in mlogentPolyPolicyRef.polyStates){
+   var state=mlogentPolyPolicyRef.polyStates[owner];if(!state||!state.hits)continue;
+   var keep=[];
+   for(var i=0;i<state.hits.length;i++){
+    var hit=state.hits[i],hitPos=hit.pos;
+    if(hitPos===undefined){var first=String(hit.target).indexOf(':'),second=String(hit.target).indexOf(':',first+1);hitPos=first>=0&&second>first?String(hit.target).substring(first+1,second):null;}
+    if(String(hitPos)!==pos)keep.push(hit);
+   }
+   state.hits=keep;
+  }
+ };
+ mlogentPolyPolicyRef.polyMarkRebuild=function(tile,now){
+  if(!tile)return;
+  var pos=String(tile.pos());mlogentPolyPolicyRef.polyClearTile(tile);
+  var slots=mlogentPolyPolicyRef.polyRebuildSlots,index=slots.indexOf(pos);
+  if(index<0){
+   if(slots.length<2048){index=slots.length;slots.push(pos);}
+   else{index=mlogentPolyPolicyRef.polyRebuildCursor%2048;delete mlogentPolyPolicyRef.polyRebuilds[slots[index]];slots[index]=pos;mlogentPolyPolicyRef.polyRebuildCursor=(index+1)%2048;}
+  }
+  mlogentPolyPolicyRef.polyRebuilds[pos]=now+600000;
+ };
  mlogentPolyPolicyRef.polyState=function(player){
   var key='c'+player.con.hashCode(),s=mlogentPolyPolicyRef.polyStates[key];
   if(!s)s=mlogentPolyPolicyRef.polyStates[key]={mode:'watch',hits:[],graceUntil:0};
@@ -51,7 +84,9 @@ INSTALL_JS = r"""
   var player=action.player,who='c'+player.con.hashCode(),team=String(player.team());
   // Never retain pooled Administration actions, tiles or buildings. Only
   // bounded connection references are retained and cleaned after disconnect.
-  var target=team+':'+action.tile.pos()+':'+action.block.id+':'+action.rotation;
+  var pos=String(action.tile.pos()),rebuildUntil=mlogentPolyPolicyRef.polyRebuilds[pos];
+  if(rebuildUntil){if(now<rebuildUntil){mlogentPolyPolicyRef.polyStats.rebuildsSuppressed++;return;}delete mlogentPolyPolicyRef.polyRebuilds[pos];}
+  var target=team+':'+pos+':'+action.block.id+':'+action.rotation;
   var old=mlogentPolyPolicyRef.polyTargets[target],s=mlogentPolyPolicyRef.polyState(player);
   if(!old||now<old.at||now-old.at>mlogentPolyPolicyRef.polyWindowMs||!old.con.isConnected()){
    if(mlogentPolyPolicyRef.polySlotIndex[target]===undefined){
@@ -60,7 +95,7 @@ INSTALL_JS = r"""
     else{slot=mlogentPolyPolicyRef.polyCursor;var victim=mlogentPolyPolicyRef.polySlots[slot];delete mlogentPolyPolicyRef.polyTargets[victim];delete mlogentPolyPolicyRef.polySlotIndex[victim];mlogentPolyPolicyRef.polySlots[slot]=target;mlogentPolyPolicyRef.polyCursor=(mlogentPolyPolicyRef.polyCursor+1)%2048;}
     mlogentPolyPolicyRef.polySlotIndex[target]=slot;
    }
-   mlogentPolyPolicyRef.polyTargets[target]={owner:who,con:player.con,at:now,team:team,configPresent:action.config!=null};return;
+   mlogentPolyPolicyRef.polyTargets[target]={owner:who,con:player.con,at:now,team:team,pos:pos,configPresent:action.config!=null};return;
   }
   if(old.owner===who){old.at=now;return;}
   if(s.mode!=='watch'||now<s.graceUntil)return;
@@ -70,7 +105,7 @@ INSTALL_JS = r"""
   for(var i=0;i<hits.length;i++)if(hits[i].target===target)return;
   // Only a subsequent request at a DISTINCT teammate target counts. Repeated
   // snapshots of one plan do not produce five hits or accuse the first sender.
-  s.hits.push({target:target,at:now,owner:old.owner,
+  s.hits.push({target:target,pos:pos,at:now,owner:old.owner,
    missingConfig:old.configPresent&&action.config==null});
   mlogentPolyPolicyRef.polyStats.overlaps++;
   if(s.hits.length>=mlogentPolyPolicyRef.polyThreshold)mlogentPolyPolicyRef.polyAsk(player,now);
@@ -91,6 +126,12 @@ INSTALL_JS = r"""
    if(t&&(now<t.at||now-t.at>mlogentPolyPolicyRef.polyWindowMs||!active[t.owner]))delete mlogentPolyPolicyRef.polyTargets[key];
   }
   mlogentPolyPolicyRef.polyCursor=mlogentPolyPolicyRef.polySlots.length?mlogentPolyPolicyRef.polyCursor%mlogentPolyPolicyRef.polySlots.length:0;
+  for(var i=0;i<32&&mlogentPolyPolicyRef.polyRebuildSlots.length;i++){
+   var slot=mlogentPolyPolicyRef.polyRebuildCursor++%mlogentPolyPolicyRef.polyRebuildSlots.length,pos=mlogentPolyPolicyRef.polyRebuildSlots[slot],until=mlogentPolyPolicyRef.polyRebuilds[pos];
+   if(until&&now<until)continue;
+   if(until)delete mlogentPolyPolicyRef.polyRebuilds[pos];
+  }
+  mlogentPolyPolicyRef.polyRebuildCursor=mlogentPolyPolicyRef.polyRebuildSlots.length?mlogentPolyPolicyRef.polyRebuildCursor%mlogentPolyPolicyRef.polyRebuildSlots.length:0;
  };
  if(mlogentPolyRootRef._mlogentPolyMenuId===undefined){
   mlogentPolyRootRef._mlogentPolyMenuId=Packages.mindustry.ui.Menus.registerMenu(
@@ -116,12 +157,25 @@ INSTALL_JS = r"""
   });
   Events.on(Packages.mindustry.game.EventType.WorldLoadEvent,function(){
    var current=mlogentPolyRootRef._mcpSnapshotPolicy;
-   if(current){current.polyStates={};current.polyTargets={};current.polySlots=[];current.polySlotIndex={};current.polyCursor=0;}
+   if(current){current.polyStates={};current.polyTargets={};current.polySlots=[];current.polySlotIndex={};current.polyCursor=0;current.polyRebuilds={};current.polyRebuildSlots=[];current.polyRebuildCursor=0;}
   });
   mlogentPolyRootRef._mlogentPolyHooks=true;
+ }
+ if(!mlogentPolyRootRef._mlogentPolyLifecycleHooks){
+  Events.on(Packages.mindustry.game.EventType.BlockBuildEndEvent,function(event){
+   var current=mlogentPolyRootRef._mcpSnapshotPolicy;
+   try{if(current&&current.polyClearTile)current.polyClearTile(event.tile);}
+   catch(error){if(current){current.polyEnabled=false;current.polyError=String(error);}}
+  });
+  Events.on(Packages.mindustry.game.EventType.BlockDestroyEvent,function(event){
+   var current=mlogentPolyRootRef._mcpSnapshotPolicy;
+   try{if(current&&current.polyMarkRebuild)current.polyMarkRebuild(event.tile,java.lang.System.currentTimeMillis());}
+   catch(error){if(current){current.polyEnabled=false;current.polyError=String(error);}}
+  });
+  mlogentPolyRootRef._mlogentPolyLifecycleHooks=true;
  }
 })();
 """
 
 from .world_i18n import INSTALL_JS as I18N_INSTALL_JS
-INSTALL_JS = I18N_INSTALL_JS + INSTALL_JS
+INSTALL_JS = I18N_INSTALL_JS + POLY_INSTALL_JS

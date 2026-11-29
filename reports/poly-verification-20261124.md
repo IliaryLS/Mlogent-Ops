@@ -39,6 +39,16 @@ Actual client menu rendering, reply and kick behavior have not been verified
 against a real player, and no test kick was issued. AFK module source includes
 the menu coordination change. Existing enabled services remained active.
 
+## Follow-up — 2026-11-29
+
+Placement-request ownership could outlive the plan's useful lifecycle: the
+tracker only expired by time, while completed or demolished buildings did not
+invalidate their tile observations. A later rebuild could therefore resemble a
+teammate following an old plan. The policy now clears target hits on build
+completion/destruction and suppresses follow-counting on a demolished tile for
+ten minutes. Suppression state is bounded to 2048 tile positions and expires
+incrementally. Reapplying the installer preserves live challenge state.
+
 Backup: `out/deploy-backups/poly-20261124` on the operations deployment.
 Set profile `polyVerification` false to disable future starts; if awake, set
 `this._mcpSnapshotPolicy.polyEnabled=false` for immediate disable.

@@ -7,6 +7,13 @@
 - 根据世界服务CPU配额、主机可用资源、帧耗时和堆占用限制自适应最高频率；迟滞恢复、监测过期回退与每玩家带宽限制共同生效。
 - 将原生 `/push` 请求持久化投递到服务器 Agent 收件箱，移除旧中继的自动群发路径；投递失败保留原文件重试。
 
+## 0.2.2 — 2026-11-29
+
+- Clear PolyAI plan observations when a building completes or is destroyed.
+- Ignore placement requests on a recently demolished tile for ten minutes, so
+  rebuilding an old structure does not count as cooperative following.
+- Preserve live PolyAI challenge state when refreshing the policy hooks.
+
 ## 0.2.1 — 2026-11-24
 
 - Use a module-specific language-helper reference so later startup loops cannot
