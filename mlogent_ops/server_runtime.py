@@ -208,36 +208,43 @@ class Runtime:
             task.process = proc
             done = asyncio.create_task(collect())
             cancelled = asyncio.create_task(task.cancel.wait())
-            ready, _ = await asyncio.wait(
-                {done, cancelled}, timeout=task.timeout,
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if done in ready:
-                try:
-                    await done
-                    state = "exited"
-                    task.process = None
-                except Exception:
-                    if proc.returncode is None:
-                        await self._finish_cleanup(task, proc, done, cancelled)
-                    state = "cleanup_failed"
-            elif cancelled in ready:
-                state = "cancelled"
-            else:
-                state = "timed_out"
-            if state in ("cancelled", "timed_out"):
-                # Only signal a live leader's group. If its leader has already
-                # exited while descendants retain pipes, fail closed and let
-                # the service cgroup remain the administrator's cleanup boundary.
-                try:
-                    cleaned = await self._finish_cleanup(task, proc, done, cancelled)
-                except asyncio.CancelledError:
-                    state = "cleanup_failed"
-                    raise
-                if not cleaned:
-                    state = "cleanup_failed"
-            if state == "exited":
-                task.exit_code = proc.returncode
+            try:
+                ready, _ = await asyncio.wait(
+                    {done, cancelled}, timeout=task.timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if done in ready:
+                    try:
+                        await done
+                        state = "exited"
+                        task.process = None
+                    except Exception:
+                        if proc.returncode is None:
+                            await self._finish_cleanup(task, proc, done, cancelled)
+                        state = "cleanup_failed"
+                elif cancelled in ready:
+                    state = "cancelled"
+                else:
+                    state = "timed_out"
+                if state in ("cancelled", "timed_out"):
+                    # Only signal a live leader's group. If its leader has already
+                    # exited while descendants retain pipes, fail closed and let
+                    # the service cgroup remain the administrator's cleanup boundary.
+                    try:
+                        cleaned = await self._finish_cleanup(task, proc, done, cancelled)
+                    except asyncio.CancelledError:
+                        state = "cleanup_failed"
+                        raise
+                    if not cleaned:
+                        state = "cleanup_failed"
+                if state == "exited":
+                    task.exit_code = proc.returncode
+            finally:
+                # Consume the event waiter on every lifecycle path. Normal exit
+                # skips process cleanup, but must not leave this task pending.
+                if not cancelled.done():
+                    cancelled.cancel()
+                await asyncio.gather(cancelled, return_exceptions=True)
         except OSError:
             state = "launch_failed"
         finally:

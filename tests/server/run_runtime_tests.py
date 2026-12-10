@@ -106,6 +106,29 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["state"], "exited")
         killpg.assert_not_called()
 
+    async def test_repeated_normal_exits_consume_cancel_waiters_after_eviction(self):
+        waiters = []
+        original_create_task = asyncio.create_task
+
+        def track_waiter(coro, *args, **kwargs):
+            task = original_create_task(coro, *args, **kwargs)
+            if getattr(coro, "__qualname__", "") == "Event.wait":
+                waiters.append(task)
+            return task
+
+        first_task_id = None
+        with patch("mlogent_ops.server_runtime.asyncio.create_task", side_effect=track_waiter):
+            for index in range(rt.MAX_RESULTS_PER_SUBJECT + 1):
+                result = await self.fixture("print('finished')", request_id=f"repeat-{index}")
+                if index == 0:
+                    first_task_id = result["task_id"]
+
+        self.assertEqual(len(waiters), rt.MAX_RESULTS_PER_SUBJECT + 1)
+        self.assertTrue(all(waiter.done() and waiter.cancelled() for waiter in waiters))
+        self.assertNotIn(first_task_id, self.runtime.results)
+        with self.assertRaisesRegex(Rejected, "result_expired"):
+            await self.runtime.dispatch(action(request_id="repeat-0"))
+
     async def test_nonzero_output_and_environment(self):
         with patch.dict(os.environ, OPS_TEST_SECRET="inherited-secret"):
             result = await self.fixture(
