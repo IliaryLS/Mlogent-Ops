@@ -70,6 +70,7 @@ class Task:
     exit_code: int | None = None
     output: dict = field(default_factory=lambda: dict.fromkeys(STREAMS, ""))
     truncated: dict = field(default_factory=lambda: dict.fromkeys(STREAMS, False))
+    process: object | None = None
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     worker: asyncio.Task | None = None
 
@@ -98,6 +99,7 @@ class Runtime:
         self.requests = {}
         self.cleanup_tasks = set()
         self.stopping = False
+        self.degraded = False
 
     def prune(self):
         now = time.monotonic()
@@ -122,17 +124,22 @@ class Runtime:
         while len(self.results) > MAX_RESULTS:
             self._drop_result(next(iter(self.results)))
 
-    async def _finish_cleanup(self, proc, done, cancelled):
+    async def _finish_cleanup(self, task, proc, done, cancelled):
+        kill_failed = False
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         except OSError:
+            kill_failed = True
+        finally:
+            cancelled.cancel()
+        if kill_failed:
             return False
-        cancelled.cancel()
         ready, _ = await asyncio.wait({done}, timeout=CLEANUP_GRACE)
         if done in ready:
             await asyncio.gather(done, return_exceptions=True)
+            task.process = None
             return True
         for pipe in (1, 2):
             transport = proc._transport.get_pipe_transport(pipe)
@@ -169,6 +176,7 @@ class Runtime:
                 stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
+            task.process = proc
             done = asyncio.create_task(collect())
             cancelled = asyncio.create_task(task.cancel.wait())
             try:
@@ -190,7 +198,7 @@ class Runtime:
                 # The unit cgroup is the service-stop boundary. Per-task cleanup
                 # kills the process group and bounds pipe/reaper waiting.
                 try:
-                    cleaned = await self._finish_cleanup(proc, done, cancelled)
+                    cleaned = await self._finish_cleanup(task, proc, done, cancelled)
                 except asyncio.CancelledError:
                     state = "cleanup_failed"
                     raise
@@ -206,12 +214,16 @@ class Runtime:
                 task.truncated[name] |= len(clean) > OUTPUT
                 task.output[name] = clean[:OUTPUT]
             task.state = state
+            if state == "cleanup_failed":
+                self.degraded = True
             self._retain_result(task)
             audit(event="finished", subject=task.subject, action=task.action,
                   task_id=task.id, state=state, exit_code=task.exit_code)
             task.worker = None
 
     def start(self, subject, request):
+        if self.degraded:
+            raise Rejected("degraded")
         action = request["action"]
         argv = self.policy.argv(subject, action, request["args"])
         timeout = integer(request["timeout"], 1, 30)
@@ -260,7 +272,8 @@ class Runtime:
         if op == "ops_capabilities":
             return {"actions": self.policy.capabilities(subject), "max_timeout": 30,
                     "result_retention_seconds": RESULT_RETENTION,
-                    "request_deduplication_seconds": REPLAY_RETENTION}
+                    "request_deduplication_seconds": REPLAY_RETENTION,
+                    "degraded": self.degraded, "accepting_tasks": not self.degraded}
         if op == "ops_list":
             tasks = [task for task in (*self.running.values(), *self.results.values())
                      if task.subject == subject]
@@ -278,6 +291,16 @@ class Runtime:
             task.cancel.set()
             if task.worker is not None:
                 await asyncio.shield(task.worker)
+            elif task.process is not None:
+                try:
+                    os.killpg(task.process.pid, signal.SIGKILL)
+                except (ProcessLookupError, OSError):
+                    pass
+                try:
+                    await asyncio.wait_for(task.process.wait(), CLEANUP_GRACE)
+                    task.process = None
+                except (asyncio.TimeoutError, OSError):
+                    pass
         if op == "ops_read":
             stream = request["stream"]
             if stream not in STREAMS:
@@ -305,6 +328,7 @@ class Runtime:
             for task in tasks:
                 if task.worker in pending:
                     task.state = "cleanup_failed"
+                    self.degraded = True
                     audit(event="shutdown_cleanup_deadline", subject=task.subject,
                           action=task.action, task_id=task.id)
 

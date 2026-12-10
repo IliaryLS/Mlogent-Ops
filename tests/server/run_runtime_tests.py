@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -44,6 +45,21 @@ class PolicyTests(unittest.TestCase):
             rules.argv("issuer:alice", "/bin/sh", {})
         with self.assertRaisesRegex(Rejected, "invalid_arguments"):
             rules.argv("issuer:alice", "uptime", {"argv": [";id"]})
+
+    def test_unit_capability_output_is_bounded(self):
+        units = [f"{index:02d}" + "x" * 120 + ".service" for index in range(64)]
+        rules = Policy(dict(
+            gateway_uid=1, subjects={"issuer:alice": ["service_status", "service_logs"]},
+            status_units=units, log_units=units,
+        ))
+        payload = json.dumps(rules.capabilities("issuer:alice")).encode("ascii")
+        self.assertLess(len(payload), 20 * 1024)
+        for invalid_units in (units + ["overflow.service"], [units[0], units[0]]):
+            with self.assertRaisesRegex(ValueError, "invalid configured service unit"):
+                Policy(dict(
+                    gateway_uid=1, subjects={"issuer:alice": ["service_status"]},
+                    status_units=invalid_units, log_units=[],
+                ))
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires real Linux processes")
@@ -122,12 +138,30 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
             "(os.setsid(),time.sleep(60)) if child == 0 else "
             "(print(child,flush=True),os._exit(0))"
         )
+        active = await self.fixture(
+            "import time; time.sleep(60)", op="start", request_id="before-failure",
+        )
+        await asyncio.sleep(.05)
         started = time.monotonic()
         try:
             result = await self.fixture(code, timeout=1)
             self.assertEqual(result["state"], "cleanup_failed")
             self.assertLess(time.monotonic() - started, 4)
             child = int(self.runtime.results[result["task_id"]].output["stdout"])
+            capabilities = await self.runtime.dispatch(request("capabilities"))
+            self.assertTrue(capabilities["degraded"])
+            self.assertFalse(capabilities["accepting_tasks"])
+            status = await self.runtime.dispatch(request("status", task_id=result["task_id"]))
+            self.assertEqual(status["state"], "cleanup_failed")
+            retry = await self.runtime.dispatch(request("cancel", task_id=result["task_id"]))
+            self.assertEqual(retry["state"], "cleanup_failed")
+            self.assertEqual(await self.runtime.dispatch(request("list")), {
+                "tasks": [task.snapshot() for task in self.runtime.results.values()]
+            })
+            with self.assertRaisesRegex(Rejected, "degraded"):
+                await self.runtime.dispatch(action("start", "after-cleanup-failure"))
+            cancelled = await self.runtime.dispatch(request("cancel", task_id=active["task_id"]))
+            self.assertEqual(cancelled["state"], "cancelled")
         finally:
             if "child" in locals():
                 try:
@@ -144,6 +178,20 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.01)
                 else:
                     self.fail("escaped descendant remains live")
+
+    async def test_kill_error_still_cancels_cleanup_waiter(self):
+        cancelled = asyncio.create_task(asyncio.Event().wait())
+        done = asyncio.create_task(asyncio.Event().wait())
+        try:
+            with patch("mlogent_ops.server_runtime.os.killpg", side_effect=PermissionError):
+                cleaned = await self.runtime._finish_cleanup(
+                    SimpleNamespace(process=None), SimpleNamespace(pid=1), done, cancelled,
+                )
+            self.assertFalse(cleaned)
+            self.assertTrue(cancelled.cancelled())
+        finally:
+            done.cancel()
+            await asyncio.gather(done, return_exceptions=True)
 
     async def test_running_capacity_and_cancel(self):
         code = "import time; time.sleep(60)"

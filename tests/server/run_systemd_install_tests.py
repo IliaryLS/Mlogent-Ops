@@ -55,24 +55,31 @@ def envelope(op, subject="issuer:integration", scope="ops:diagnostics", **fields
     return {"v": 1, "op": op, "subject": subject, "scope": scope, **fields}
 
 
+def unavailable(reason, required):
+    if required:
+        raise RuntimeError("required systemd integration environment unavailable: " + reason)
+    print("SKIP systemd install check " + reason)
+
+
 def main():
+    required = os.environ.get("MLOGENT_OPS_REQUIRE_SYSTEMD") == "1"
     if sys.platform != "linux" or os.geteuid() != 0:
-        print("SKIP systemd install check requires a Linux root runner")
+        unavailable("requires a Linux root runner", required)
         return
     import grp
     import pwd
 
     for command in ("systemctl", "systemd-analyze", "setpriv", "groupadd", "useradd", "userdel", "groupdel"):
         if shutil.which(command) is None:
-            print(f"SKIP systemd install check needs {command}")
+            unavailable(f"needs {command}", required)
             return
     if not SYSTEM_UNIT_DIR.is_dir() or run("systemctl", "show-environment", check=False).returncode:
-        print("SKIP systemd is not available as the active init system")
+        unavailable("systemd is not available as the active init system", required)
         return
 
     gateway_uid = int(os.environ.get("SUDO_UID", "-1"))
     if gateway_uid <= 0:
-        print("SKIP systemd check needs the invoking non-root SUDO_UID")
+        unavailable("needs the invoking non-root SUDO_UID", required)
         return
     runtime_user = f"mlogent-ops-rt-{os.getpid()}"
     gateway_group = f"mlogent-ops-gw-{os.getpid()}"
@@ -128,7 +135,9 @@ def main():
         config_path.parent.mkdir(parents=True, exist_ok=True)
         config = {
             "gateway_uid": gateway_uid,
-            "subjects": {"issuer:integration": ["uptime", "memory", "disk", "service_status"]},
+            "subjects": {"issuer:integration": [
+                "uptime", "cpu", "memory", "disk", "processes", "network", "service_status",
+            ]},
             "status_units": [f"{unit_name}.service"],
             "log_units": [],
         }
@@ -159,7 +168,7 @@ def main():
         assert f"User={runtime_user}" in service_identity, service_identity
         assert f"Group={gateway_group}" in service_identity, service_identity
 
-        for action in ("uptime", "memory", "disk"):
+        for action in ("uptime", "cpu", "memory", "disk", "processes", "network"):
             reply = rpc(socket_path, gateway_uid, gateway_gid, envelope(
                 "ops_exec", action=action, args={}, timeout=10, request_id=f"linux-{action}",
             ))

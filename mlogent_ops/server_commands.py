@@ -22,6 +22,7 @@ COMMANDS = {
 }
 UNIT_ACTIONS = {"service_status", "service_logs"}
 MAX_SUBJECTS = 64
+MAX_UNITS_PER_ACTION = 64
 UNIT = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,127}\.service")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_:@.-]{1,128}")
 REDACTIONS = (
@@ -51,9 +52,9 @@ class Policy:
                 raise ValueError("invalid subject or action grant")
         self.units = {"service_status": config["status_units"], "service_logs": config["log_units"]}
         for units in self.units.values():
-            if not isinstance(units, list) or any(
-                not isinstance(unit, str) or not UNIT.fullmatch(unit) for unit in units
-            ):
+            if (not isinstance(units, list) or len(units) > MAX_UNITS_PER_ACTION
+                    or any(not isinstance(unit, str) or not UNIT.fullmatch(unit) for unit in units)
+                    or len(set(units)) != len(units)):
                 raise ValueError("invalid configured service unit")
 
     def capabilities(self, subject):
