@@ -203,7 +203,8 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
         try:
             with patch("mlogent_ops.server_runtime.os.killpg", side_effect=PermissionError):
                 cleaned = await self.runtime._finish_cleanup(
-                    SimpleNamespace(process=None), SimpleNamespace(pid=1), done, cancelled,
+                    SimpleNamespace(process=None, returncode=None),
+                    SimpleNamespace(pid=1), done, cancelled,
                 )
             await asyncio.sleep(0)
             self.assertFalse(cleaned)
