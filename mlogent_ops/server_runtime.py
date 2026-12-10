@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import OrderedDict
 from dataclasses import dataclass, field
 import json
 import logging
@@ -14,16 +15,22 @@ import sys
 import time
 import uuid
 
-from .server_commands import IDENTIFIER, Policy, Rejected, redact
+from .server_commands import IDENTIFIER, MAX_SUBJECTS, Policy, Rejected, redact
 
 FRAME = 8192
 OUTPUT = 32768  # per stream
 PAGE = 4096
-RETENTION = 900
-MAX_TASKS = 128
+RESULT_RETENTION = 300
+REPLAY_RETENTION = 900
+MAX_RESULTS = 128
+MAX_RESULTS_PER_SUBJECT = 32
+MAX_REPLAYS = 256
+MAX_REPLAYS_PER_SUBJECT = 64
 MAX_RUNNING = 4
 MAX_PER_SUBJECT = 2
 MAX_CLIENTS = 16
+CLEANUP_GRACE = 1.0
+SHUTDOWN_GRACE = 5.0
 STREAMS = ("stdout", "stderr")
 COMMON = {"v", "op", "subject", "scope"}
 FIELDS = {
@@ -74,19 +81,67 @@ class Task:
         }
 
 
+@dataclass(frozen=True)
+class Replay:
+    action: str
+    argv: tuple
+    timeout: int
+    task_id: str
+    expires: float
+
+
 class Runtime:
     def __init__(self, policy):
         self.policy = policy
-        self.tasks = {}
+        self.running = {}
+        self.results = OrderedDict()
         self.requests = {}
+        self.cleanup_tasks = set()
         self.stopping = False
 
     def prune(self):
         now = time.monotonic()
-        for task in list(self.tasks.values()):
+        for task_id, task in list(self.results.items()):
             if task.expires <= now:
-                del self.tasks[task.id]
-                del self.requests[task.subject, task.request_id]
+                self._drop_result(task_id)
+        for key, replay in list(self.requests.items()):
+            if replay.expires <= now:
+                del self.requests[key]
+
+    def _drop_result(self, task_id):
+        task = self.results.pop(task_id)
+        task.output = dict.fromkeys(STREAMS, "")
+
+    def _retain_result(self, task):
+        self.running.pop(task.id, None)
+        task.expires = time.monotonic() + RESULT_RETENTION
+        self.results[task.id] = task
+        while sum(item.subject == task.subject for item in self.results.values()) > MAX_RESULTS_PER_SUBJECT:
+            oldest = next(key for key, item in self.results.items() if item.subject == task.subject)
+            self._drop_result(oldest)
+        while len(self.results) > MAX_RESULTS:
+            self._drop_result(next(iter(self.results)))
+
+    async def _finish_cleanup(self, proc, done, cancelled):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            return False
+        cancelled.cancel()
+        ready, _ = await asyncio.wait({done}, timeout=CLEANUP_GRACE)
+        if done in ready:
+            await asyncio.gather(done, return_exceptions=True)
+            return True
+        for pipe in (1, 2):
+            transport = proc._transport.get_pipe_transport(pipe)
+            if transport is not None:
+                transport.close()
+        done.cancel()
+        self.cleanup_tasks.add(done)
+        done.add_done_callback(self.cleanup_tasks.discard)
+        return False
 
     async def execute(self, task):
         state = "launch_failed"
@@ -122,20 +177,25 @@ class Runtime:
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if done in ready:
-                    await done
-                    state = "exited"
+                    try:
+                        await done
+                        state = "exited"
+                    except Exception:
+                        state = "cleanup_failed"
                 elif cancelled in ready:
                     state = "cancelled"
                 else:
                     state = "timed_out"
             finally:
-                # Kill even when the leader exits first and a descendant survives.
+                # The unit cgroup is the service-stop boundary. Per-task cleanup
+                # kills the process group and bounds pipe/reaper waiting.
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                cancelled.cancel()
-                await asyncio.gather(done, cancelled, return_exceptions=True)
+                    cleaned = await self._finish_cleanup(proc, done, cancelled)
+                except asyncio.CancelledError:
+                    state = "cleanup_failed"
+                    raise
+                if not cleaned:
+                    state = "cleanup_failed"
                 if state == "exited":
                     task.exit_code = proc.returncode
         except OSError:
@@ -146,9 +206,10 @@ class Runtime:
                 task.truncated[name] |= len(clean) > OUTPUT
                 task.output[name] = clean[:OUTPUT]
             task.state = state
-            task.expires = time.monotonic() + RETENTION
+            self._retain_result(task)
             audit(event="finished", subject=task.subject, action=task.action,
                   task_id=task.id, state=state, exit_code=task.exit_code)
+            task.worker = None
 
     def start(self, subject, request):
         action = request["action"]
@@ -161,13 +222,25 @@ class Runtime:
         if previous := self.requests.get(key):
             if (previous.action, previous.argv, previous.timeout) != (action, argv, timeout):
                 raise Rejected("request_conflict")
-            return previous
-        running = [task for task in self.tasks.values() if task.state == "running"]
-        if (len(self.tasks) >= MAX_TASKS or len(running) >= MAX_RUNNING
-                or sum(task.subject == subject for task in running) >= MAX_PER_SUBJECT):
+            previous_task = self.running.get(previous.task_id) or self.results.get(previous.task_id)
+            if previous_task is None:
+                raise Rejected("result_expired")
+            return previous_task
+        running = list(self.running.values())
+        subject_replays = sum(owner == subject for owner, _ in self.requests)
+        subject_replay_limit = min(
+            MAX_REPLAYS_PER_SUBJECT,
+            MAX_REPLAYS // len(self.policy.subjects),
+        )
+        if (len(running) >= MAX_RUNNING
+                or sum(task.subject == subject for task in running) >= MAX_PER_SUBJECT
+                or len(self.requests) >= MAX_REPLAYS
+                or subject_replays >= subject_replay_limit):
             raise Rejected("capacity")
         task = Task(uuid.uuid4().hex, subject, request_id, action, argv, timeout)
-        self.tasks[task.id] = self.requests[key] = task
+        self.running[task.id] = task
+        self.requests[key] = Replay(action, argv, timeout, task.id,
+                                    time.monotonic() + REPLAY_RETENTION)
         task.worker = asyncio.create_task(self.execute(task))
         audit(event="started", subject=subject, action=action, task_id=task.id)
         return task
@@ -186,21 +259,25 @@ class Runtime:
         self.prune()
         if op == "ops_capabilities":
             return {"actions": self.policy.capabilities(subject), "max_timeout": 30,
-                    "retention_seconds": RETENTION}
+                    "result_retention_seconds": RESULT_RETENTION,
+                    "request_deduplication_seconds": REPLAY_RETENTION}
         if op == "ops_list":
-            return {"tasks": [task.snapshot() for task in self.tasks.values() if task.subject == subject]}
+            tasks = [task for task in (*self.running.values(), *self.results.values())
+                     if task.subject == subject]
+            return {"tasks": [task.snapshot() for task in tasks]}
         if op in ("ops_exec", "ops_start"):
             task = self.start(subject, request)
-            if op == "ops_exec":
+            if op == "ops_exec" and task.worker is not None:
                 await asyncio.shield(task.worker)
             return task.snapshot()
         task_id = request["task_id"]
-        task = self.tasks.get(task_id) if isinstance(task_id, str) else None
+        task = (self.running.get(task_id) or self.results.get(task_id)) if isinstance(task_id, str) else None
         if task is None or task.subject != subject:
             raise Rejected("task_not_found")
         if op == "ops_cancel":
             task.cancel.set()
-            await asyncio.shield(task.worker)
+            if task.worker is not None:
+                await asyncio.shield(task.worker)
         if op == "ops_read":
             stream = request["stream"]
             if stream not in STREAMS:
@@ -219,10 +296,17 @@ class Runtime:
 
     async def stop(self):
         self.stopping = True
-        tasks = list(self.tasks.values())
+        tasks = list(self.running.values())
         for task in tasks:
             task.cancel.set()
-        await asyncio.gather(*(task.worker for task in tasks))
+        workers = {task.worker for task in tasks if task.worker is not None}
+        if workers:
+            _, pending = await asyncio.wait(workers, timeout=SHUTDOWN_GRACE)
+            for task in tasks:
+                if task.worker in pending:
+                    task.state = "cleanup_failed"
+                    audit(event="shutdown_cleanup_deadline", subject=task.subject,
+                          action=task.action, task_id=task.id)
 
 
 def unique_object(pairs):
@@ -303,7 +387,9 @@ async def serve(policy, path):
         server.close()
         await server.wait_closed()
         await runtime.stop()
-        await asyncio.gather(*clients, return_exceptions=True)
+        for connection in clients:
+            connection.cancel()
+        await asyncio.wait(clients, timeout=1.0)
         path.unlink(missing_ok=True)
 
 

@@ -21,6 +21,7 @@ COMMANDS = {
     ),
 }
 UNIT_ACTIONS = {"service_status", "service_logs"}
+MAX_SUBJECTS = 64
 UNIT = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,127}\.service")
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_:@.-]{1,128}")
 REDACTIONS = (
@@ -42,7 +43,7 @@ class Policy:
         if type(self.gateway_uid) is not int or not 0 < self.gateway_uid < 2**32 - 1:
             raise ValueError("gateway_uid must be a non-root Linux UID")
         self.subjects = config["subjects"]
-        if not isinstance(self.subjects, dict):
+        if not isinstance(self.subjects, dict) or len(self.subjects) > MAX_SUBJECTS:
             raise ValueError("subjects must be an object")
         for subject, actions in self.subjects.items():
             if (not IDENTIFIER.fullmatch(subject) or not isinstance(actions, list)

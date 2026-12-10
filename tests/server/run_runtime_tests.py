@@ -20,13 +20,16 @@ def request(op, subject="issuer:alice", **fields):
     return dict(v=1, op="ops_" + op, subject=subject, scope="ops:diagnostics", **fields)
 
 
-def action(op="exec", request_id="first", timeout=3):
-    return request(op, action="uptime", args={}, timeout=timeout, request_id=request_id)
+def action(op="exec", request_id="first", timeout=3, subject="issuer:alice"):
+    return request(op, subject=subject, action="uptime", args={}, timeout=timeout,
+                    request_id=request_id)
 
 
 def policy(uid=1):
     return Policy(dict(gateway_uid=uid, subjects={
-        "issuer:alice": ["uptime", "service_status"], "issuer:bob": ["uptime"],
+        "issuer:alice": ["uptime", "cpu", "memory", "disk", "processes", "network",
+                         "service_status"],
+        "issuer:bob": ["uptime"],
     }, status_units=["example.service"], log_units=[]))
 
 
@@ -89,7 +92,7 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(result["exit_code"], 7)
         self.assertTrue(result["truncated"]["stdout"])
-        task = self.runtime.tasks[result["task_id"]]
+        task = self.runtime.results[result["task_id"]]
         self.assertEqual(len(task.output["stdout"]), rt.OUTPUT)
         self.assertEqual(task.output["stderr"], "[REDACTED]\n")
 
@@ -100,7 +103,7 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
             timeout=1,
         )
         self.assertEqual(result["state"], "timed_out")
-        child = int(self.runtime.tasks[result["task_id"]].output["stdout"])
+        child = int(self.runtime.results[result["task_id"]].output["stdout"])
         for _ in range(100):
             try:
                 state = Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0]
@@ -112,18 +115,91 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
         else:
             self.fail("descendant remains live")
 
-    async def test_capacity_and_cancel(self):
+    async def test_escaped_descendant_has_bounded_cleanup(self):
+        code = (
+            "import os,time; child=os.fork(); "
+            "(os.setsid(),time.sleep(60)) if child == 0 else "
+            "(print(child,flush=True),os._exit(0))"
+        )
+        started = time.monotonic()
+        try:
+            result = await self.fixture(code, timeout=1)
+            self.assertEqual(result["state"], "cleanup_failed")
+            self.assertLess(time.monotonic() - started, 4)
+            child = int(self.runtime.results[result["task_id"]].output["stdout"])
+        finally:
+            if "child" in locals():
+                try:
+                    os.kill(child, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                for _ in range(100):
+                    try:
+                        state = Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0]
+                    except FileNotFoundError:
+                        break
+                    if state == "Z":
+                        break
+                    await asyncio.sleep(.01)
+                else:
+                    self.fail("escaped descendant remains live")
+
+    async def test_running_capacity_and_cancel(self):
         code = "import time; time.sleep(60)"
         first, second = await asyncio.gather(*(
             self.fixture(code, op="start", request_id=key) for key in ("first", "second")
         ))
         with self.assertRaisesRegex(Rejected, "capacity"):
             await self.runtime.dispatch(action("start", "third"))
+        bob_first, bob_second = await asyncio.gather(*(
+            self.fixture(code, op="start", request_id=key, subject="issuer:bob")
+            for key in ("bob-first", "bob-second")
+        ))
+        with self.assertRaisesRegex(Rejected, "capacity"):
+            await self.runtime.dispatch(action("start", "bob-third", subject="issuer:bob"))
         await asyncio.sleep(.1)
         result = await self.runtime.dispatch(request("cancel", task_id=first["task_id"]))
         self.assertEqual(result["state"], "cancelled")
         await self.runtime.stop()
-        self.assertEqual(self.runtime.tasks[second["task_id"]].state, "cancelled")
+        self.assertEqual(self.runtime.results[second["task_id"]].state, "cancelled")
+        self.assertEqual(self.runtime.results[bob_first["task_id"]].state, "cancelled")
+        self.assertEqual(self.runtime.results[bob_second["task_id"]].state, "cancelled")
+
+    async def test_real_diagnostic_templates(self):
+        for action_name in ("uptime", "cpu", "memory", "disk", "processes", "network"):
+            request_id = "real-" + action_name
+            result = await self.runtime.dispatch(request(
+                "exec", action=action_name, args={}, timeout=10, request_id=request_id,
+            ))
+            self.assertEqual(result["state"], "exited", action_name)
+            self.assertEqual(result["exit_code"], 0, action_name)
+            self.assertTrue(self.runtime.results[result["task_id"]].output["stdout"], action_name)
+
+    async def test_fair_result_retention_and_replay_tombstone(self):
+        with patch.object(rt, "MAX_RESULTS", 2), patch.object(rt, "MAX_RESULTS_PER_SUBJECT", 2):
+            for index in range(3):
+                await self.runtime.dispatch(action(request_id=f"result-{index}"))
+            bob = await self.runtime.dispatch(action(request_id="bob-survives", subject="issuer:bob"))
+            self.assertEqual(bob["exit_code"], 0)
+            self.assertIn(bob["task_id"], self.runtime.results)
+            self.assertLessEqual(len(self.runtime.results), 2)
+        self.assertLessEqual(
+            sum(task.subject == "issuer:alice" for task in self.runtime.results.values()),
+            2,
+        )
+        with self.assertRaisesRegex(Rejected, "result_expired"):
+            await self.runtime.dispatch(action(request_id="result-0"))
+        with self.assertRaisesRegex(Rejected, "request_conflict"):
+            await self.runtime.dispatch(action(request_id="result-0", timeout=2))
+
+    async def test_replay_capacity_is_fair(self):
+        with patch.object(rt, "MAX_REPLAYS_PER_SUBJECT", 2):
+            await self.runtime.dispatch(action(request_id="a1"))
+            await self.runtime.dispatch(action(request_id="a2"))
+            with self.assertRaisesRegex(Rejected, "capacity"):
+                await self.runtime.dispatch(action(request_id="a3"))
+            bob = await self.runtime.dispatch(action(request_id="b1", subject="issuer:bob"))
+            self.assertEqual(bob["exit_code"], 0)
 
     async def test_socket(self):
         if os.getuid() == 0:
@@ -144,11 +220,23 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
                             await writer.drain()
                             reply = await asyncio.wait_for(reader.readline(), 3)
                             self.assertIn("uptime", json.loads(reply)["result"]["actions"])
+                            writer.close()
+                            await writer.wait_closed()
+                            for payload in (b"not-json\n", b'{"v":1,"v":1}\n',
+                                            b"x" * (rt.FRAME + 1) + b"\n"):
+                                malformed_reader, malformed_writer = await asyncio.open_unix_connection(path)
+                                malformed_writer.write(payload)
+                                await malformed_writer.drain()
+                                malformed = await asyncio.wait_for(malformed_reader.readline(), 3)
+                                self.assertEqual(json.loads(malformed)["error"], "invalid_request")
+                                malformed_writer.close()
+                                await malformed_writer.wait_closed()
                         else:
                             self.assertEqual(await asyncio.wait_for(reader.readline(), 3), b"")
                     finally:
-                        writer.close()
-                        await writer.wait_closed()
+                        if not writer.is_closing():
+                            writer.close()
+                            await writer.wait_closed()
                 finally:
                     os.kill(os.getpid(), signal.SIGTERM)
                     await server
