@@ -22,8 +22,8 @@ sock.settimeout(3)
 sock.connect(path)
 sock.sendall(payload)
 reply = bytearray()
-while not reply.endswith(b"
-"):
+line_ending = bytes((10,))
+while not reply.endswith(line_ending):
     part = sock.recv(65536)
     if not part:
         break
