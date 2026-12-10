@@ -153,13 +153,23 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(capabilities["accepting_tasks"])
             status = await self.runtime.dispatch(request("status", task_id=result["task_id"]))
             self.assertEqual(status["state"], "cleanup_failed")
+            page = await self.runtime.dispatch(request(
+                "read", task_id=result["task_id"], stream="stdout", cursor=0, limit=64,
+            ))
+            self.assertIn(str(child), page["data"])
             retry = await self.runtime.dispatch(request("cancel", task_id=result["task_id"]))
             self.assertEqual(retry["state"], "cleanup_failed")
-            self.assertEqual(await self.runtime.dispatch(request("list")), {
-                "tasks": [task.snapshot() for task in self.runtime.results.values()]
-            })
+            listed = await self.runtime.dispatch(request("list"))
+            self.assertEqual(
+                {task["task_id"] for task in listed["tasks"]},
+                {active["task_id"], result["task_id"]},
+            )
+            active_status = await self.runtime.dispatch(request("status", task_id=active["task_id"]))
+            self.assertEqual(active_status["state"], "running")
             with self.assertRaisesRegex(Rejected, "degraded"):
                 await self.runtime.dispatch(action("start", "after-cleanup-failure"))
+            with self.assertRaisesRegex(Rejected, "degraded"):
+                await self.runtime.dispatch(action("exec", "exec-after-cleanup-failure"))
             cancelled = await self.runtime.dispatch(request("cancel", task_id=active["task_id"]))
             self.assertEqual(cancelled["state"], "cancelled")
         finally:
@@ -187,6 +197,7 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
                 cleaned = await self.runtime._finish_cleanup(
                     SimpleNamespace(process=None), SimpleNamespace(pid=1), done, cancelled,
                 )
+            await asyncio.sleep(0)
             self.assertFalse(cleaned)
             self.assertTrue(cancelled.cancelled())
         finally:
