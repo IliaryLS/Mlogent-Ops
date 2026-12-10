@@ -126,21 +126,50 @@ class Runtime:
 
     async def _finish_cleanup(self, task, proc, done, cancelled):
         kill_failed = False
+        collection_failed = False
+        if done.done():
+            try:
+                await done
+            except Exception:
+                collection_failed = True
+            else:
+                task.process = None
+                cancelled.cancel()
+                return True
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            kill_failed = True
+            # The process-group ID is the session leader's PID. Once asyncio
+            # has reaped that leader, the numeric ID can be reused, so never
+            # signal the group after observing that the leader has exited.
+            if proc.returncode is not None:
+                kill_failed = True
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    kill_failed = True
         finally:
             cancelled.cancel()
         if kill_failed:
+            for pipe in (1, 2):
+                transports = getattr(proc, "_transport", None)
+                transport = transports.get_pipe_transport(pipe) if transports else None
+                if transport is not None:
+                    transport.close()
+            if not done.done():
+                done.cancel()
+                self.cleanup_tasks.add(done)
+                done.add_done_callback(self.cleanup_tasks.discard)
             return False
         ready, _ = await asyncio.wait({done}, timeout=CLEANUP_GRACE)
         if done in ready:
-            await asyncio.gather(done, return_exceptions=True)
+            try:
+                await done
+            except Exception:
+                collection_failed = True
             task.process = None
-            return True
+            return not collection_failed
         for pipe in (1, 2):
             transport = proc._transport.get_pipe_transport(pipe)
             if transport is not None:
@@ -179,24 +208,27 @@ class Runtime:
             task.process = proc
             done = asyncio.create_task(collect())
             cancelled = asyncio.create_task(task.cancel.wait())
-            try:
-                ready, _ = await asyncio.wait(
-                    {done, cancelled}, timeout=task.timeout,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if done in ready:
-                    try:
-                        await done
-                        state = "exited"
-                    except Exception:
-                        state = "cleanup_failed"
-                elif cancelled in ready:
-                    state = "cancelled"
-                else:
-                    state = "timed_out"
-            finally:
-                # The unit cgroup is the service-stop boundary. Per-task cleanup
-                # kills the process group and bounds pipe/reaper waiting.
+            ready, _ = await asyncio.wait(
+                {done, cancelled}, timeout=task.timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done in ready:
+                try:
+                    await done
+                    state = "exited"
+                    task.process = None
+                except Exception:
+                    if proc.returncode is None:
+                        await self._finish_cleanup(task, proc, done, cancelled)
+                    state = "cleanup_failed"
+            elif cancelled in ready:
+                state = "cancelled"
+            else:
+                state = "timed_out"
+            if state in ("cancelled", "timed_out"):
+                # Only signal a live leader's group. If its leader has already
+                # exited while descendants retain pipes, fail closed and let
+                # the service cgroup remain the administrator's cleanup boundary.
                 try:
                     cleaned = await self._finish_cleanup(task, proc, done, cancelled)
                 except asyncio.CancelledError:
@@ -204,8 +236,8 @@ class Runtime:
                     raise
                 if not cleaned:
                     state = "cleanup_failed"
-                if state == "exited":
-                    task.exit_code = proc.returncode
+            if state == "exited":
+                task.exit_code = proc.returncode
         except OSError:
             state = "launch_failed"
         finally:
@@ -288,19 +320,10 @@ class Runtime:
         if task is None or task.subject != subject:
             raise Rejected("task_not_found")
         if op == "ops_cancel":
-            task.cancel.set()
-            if task.worker is not None:
-                await asyncio.shield(task.worker)
-            elif task.process is not None:
-                try:
-                    os.killpg(task.process.pid, signal.SIGKILL)
-                except (ProcessLookupError, OSError):
-                    pass
-                try:
-                    await asyncio.wait_for(task.process.wait(), CLEANUP_GRACE)
-                    task.process = None
-                except (asyncio.TimeoutError, OSError):
-                    pass
+            if task.state == "running":
+                task.cancel.set()
+                if task.worker is not None:
+                    await asyncio.shield(task.worker)
         if op == "ops_read":
             stream = request["stream"]
             if stream not in STREAMS:

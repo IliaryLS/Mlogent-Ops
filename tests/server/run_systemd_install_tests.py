@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import stat
 import subprocess
@@ -51,6 +52,16 @@ def rpc(path, uid, gid, payload):
     return result.stdout
 
 
+def read_line(pipe, timeout=5):
+    ready, _, _ = select.select([pipe], [], [], timeout)
+    if not ready:
+        raise TimeoutError("timed out waiting for the cgroup fixture")
+    line = pipe.readline()
+    if not line:
+        raise AssertionError("cgroup fixture exited before sending its handshake")
+    return line.strip()
+
+
 def envelope(op, subject="issuer:integration", scope="ops:diagnostics", **fields):
     return {"v": 1, "op": op, "subject": subject, "scope": scope, **fields}
 
@@ -76,6 +87,9 @@ def main():
     if not SYSTEM_UNIT_DIR.is_dir() or run("systemctl", "show-environment", check=False).returncode:
         unavailable("systemd is not available as the active init system", required)
         return
+    if not Path("/sys/fs/cgroup/cgroup.controllers").is_file():
+        unavailable("requires a unified cgroup v2 hierarchy", required)
+        return
 
     gateway_uid = int(os.environ.get("SUDO_UID", "-1"))
     if gateway_uid <= 0:
@@ -91,6 +105,9 @@ def main():
     user_created = False
     group_created = False
     installed = False
+    residual = None
+    residual_child_pid = None
+    service_cgroup = None
     tmp = tempfile.TemporaryDirectory(prefix="mlogent-ops-runtime-ci-", dir="/opt")
     root = Path(tmp.name)
     os.chmod(root, 0o755)
@@ -215,12 +232,64 @@ def main():
         )
         assert outside_group.returncode != 0, outside_group.stdout
 
+        control_group = run(
+            "systemctl", "show", f"{unit_name}.service", "--property=ControlGroup", "--value",
+        ).stdout.strip()
+        if not control_group.startswith("/"):
+            raise AssertionError(f"systemd did not report a service cgroup: {control_group!r}")
+        service_cgroup = Path("/sys/fs/cgroup") / control_group.lstrip("/")
+        cgroup_procs = service_cgroup / "cgroup.procs"
+        if not cgroup_procs.is_file():
+            raise AssertionError(f"service cgroup is not visible: {service_cgroup}")
+
+        # Put a disposable fixture into the installed unit's cgroup, then have
+        # it spawn a new-session child. Stopping the unit must clean both even
+        # though the child is outside the fixture's process group.
+        fixture_code = (
+            "import subprocess,sys,time; print('ready',flush=True); sys.stdin.readline(); "
+            "child=subprocess.Popen(['/usr/bin/sleep','60'],start_new_session=True); "
+            "print(child.pid,flush=True); time.sleep(60)"
+        )
+        residual = subprocess.Popen(
+            [sys.executable, "-c", fixture_code], stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert read_line(residual.stdout) == "ready"
+        cgroup_procs.write_text(f"{residual.pid}\n", encoding="ascii")
+        residual.stdin.write("start\n")
+        residual.stdin.flush()
+        residual_child_pid = int(read_line(residual.stdout))
+        for _ in range(100):
+            member_pids = set(cgroup_procs.read_text(encoding="ascii").split())
+            if {str(residual.pid), str(residual_child_pid)} <= member_pids:
+                break
+            time.sleep(0.01)
+        else:
+            raise AssertionError("controlled residual child did not join the service cgroup")
+
         run("systemctl", "stop", f"{unit_name}.service")
         installed = False
         assert not socket_path.exists(), "RuntimeDirectory must be cleaned when the unit stops"
+        residual.wait(timeout=3)
+        if service_cgroup.exists() and cgroup_procs.exists():
+            assert not cgroup_procs.read_text(encoding="ascii").strip(), (
+                "service cgroup still has processes after stop"
+            )
     finally:
         if installed:
             run("systemctl", "stop", f"{unit_name}.service", check=False)
+        if residual is not None:
+            if residual.poll() is None:
+                residual.kill()
+            residual.wait(timeout=3)
+        if (residual_child_pid is not None and service_cgroup is not None
+                and service_cgroup.exists()):
+            cgroup_procs = service_cgroup / "cgroup.procs"
+            if cgroup_procs.is_file() and str(residual_child_pid) in cgroup_procs.read_text().split():
+                try:
+                    os.kill(residual_child_pid, 9)
+                except ProcessLookupError:
+                    pass
         unit_path.unlink(missing_ok=True)
         config_path.unlink(missing_ok=True)
         run("systemctl", "daemon-reload", check=False)

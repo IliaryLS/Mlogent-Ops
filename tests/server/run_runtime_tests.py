@@ -100,6 +100,12 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(Rejected, "forbidden"):
                 await self.runtime.dispatch(request("list") | {"scope": scope})
 
+    async def test_normal_exit_does_not_signal_reaped_process_group(self):
+        with patch("mlogent_ops.server_runtime.os.killpg") as killpg:
+            result = await self.fixture("print('finished')")
+        self.assertEqual(result["state"], "exited")
+        killpg.assert_not_called()
+
     async def test_nonzero_output_and_environment(self):
         with patch.dict(os.environ, OPS_TEST_SECRET="inherited-secret"):
             result = await self.fixture(
@@ -157,7 +163,9 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
                 "read", task_id=result["task_id"], stream="stdout", cursor=0, limit=64,
             ))
             self.assertIn(str(child), page["data"])
-            retry = await self.runtime.dispatch(request("cancel", task_id=result["task_id"]))
+            with patch("mlogent_ops.server_runtime.os.killpg") as killpg:
+                retry = await self.runtime.dispatch(request("cancel", task_id=result["task_id"]))
+                killpg.assert_not_called()
             self.assertEqual(retry["state"], "cleanup_failed")
             listed = await self.runtime.dispatch(request("list"))
             self.assertEqual(
