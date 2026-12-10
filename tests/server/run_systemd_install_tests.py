@@ -39,9 +39,11 @@ def run(*args, check=True, **kwargs):
 def rpc(path, uid, gid, payload):
     result = run(
         shutil.which("setpriv"), "--reuid", str(uid), "--regid", str(gid),
-        "--clear-groups", "/usr/bin/python3", "-c", CLIENT, str(path),
+        "--clear-groups", "/usr/bin/python3", "-c", CLIENT, str(path), check=False,
         input=json.dumps(payload) + "\n",
     )
+    if result.returncode:
+        raise AssertionError(f"gateway RPC failed: {result.stderr} {result.stdout}")
     return result.stdout
 
 
