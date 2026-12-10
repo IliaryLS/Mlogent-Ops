@@ -1,0 +1,158 @@
+"""Exercise the protocol and lifecycle using disposable Linux processes."""
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from mlogent_ops import server_runtime as rt
+from mlogent_ops.server_commands import COMMANDS, Policy, Rejected
+
+
+def request(op, subject="issuer:alice", **fields):
+    return dict(v=1, op="ops_" + op, subject=subject, scope="ops:diagnostics", **fields)
+
+
+def action(op="exec", request_id="first", timeout=3):
+    return request(op, action="uptime", args={}, timeout=timeout, request_id=request_id)
+
+
+def policy(uid=1):
+    return Policy(dict(gateway_uid=uid, subjects={
+        "issuer:alice": ["uptime", "service_status"], "issuer:bob": ["uptime"],
+    }, status_units=["example.service"], log_units=[]))
+
+
+class PolicyTests(unittest.TestCase):
+    def test_parameter_boundaries(self):
+        rules = policy()
+        for unit in ("../../etc/shadow", "--help", "example.service\n", "other.service"):
+            with self.assertRaisesRegex(Rejected, "invalid_arguments"):
+                rules.argv("issuer:alice", "service_status", {"unit": unit})
+        with self.assertRaisesRegex(Rejected, "action_denied"):
+            rules.argv("issuer:alice", "/bin/sh", {})
+        with self.assertRaisesRegex(Rejected, "invalid_arguments"):
+            rules.argv("issuer:alice", "uptime", {"argv": [";id"]})
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires real Linux processes")
+class LinuxTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.runtime = rt.Runtime(policy())
+
+    async def asyncTearDown(self):
+        await self.runtime.stop()
+
+    async def fixture(self, code, **kwargs):
+        # Only the in-process test replaces a trusted template. No RPC accepts argv.
+        with patch.dict(COMMANDS, uptime=(sys.executable, "-c", code)):
+            return await self.runtime.dispatch(action(**kwargs))
+
+    async def test_uptime_and_replay(self):
+        result, replay = await asyncio.gather(
+            self.runtime.dispatch(action()), self.runtime.dispatch(action())
+        )
+        self.assertEqual(result, replay)
+        self.assertEqual(result["exit_code"], 0)
+        task_id = result["task_id"]
+        page = await self.runtime.dispatch(request(
+            "read", task_id=task_id, stream="stdout", cursor=0, limit=4,
+        ))
+        self.assertEqual(len(page["data"]), 4)
+        self.assertEqual(page["next_cursor"], 4)
+        self.assertFalse(page["eof"])
+        with self.assertRaisesRegex(Rejected, "request_conflict"):
+            await self.runtime.dispatch(action(timeout=2))
+        for op, extra in (("status", {}), ("cancel", {}), ("read", {
+            "stream": "stdout", "cursor": 0, "limit": 4,
+        })):
+            with self.assertRaisesRegex(Rejected, "task_not_found"):
+                await self.runtime.dispatch(request(op, "issuer:bob", task_id=task_id, **extra))
+        self.assertEqual(await self.runtime.dispatch(request("list", "issuer:bob")), {"tasks": []})
+        for scope in (None, "reader", "player"):
+            with self.assertRaisesRegex(Rejected, "forbidden"):
+                await self.runtime.dispatch(request("list") | {"scope": scope})
+
+    async def test_nonzero_output_and_environment(self):
+        with patch.dict(os.environ, OPS_TEST_SECRET="inherited-secret"):
+            result = await self.fixture(
+                "import os,sys; assert 'OPS_TEST_SECRET' not in os.environ; "
+                "assert os.getcwd() == '/'; print('token=synthetic', file=sys.stderr); "
+                "print('x'*1000000); sys.exit(7)"
+            )
+        self.assertEqual(result["exit_code"], 7)
+        self.assertTrue(result["truncated"]["stdout"])
+        task = self.runtime.tasks[result["task_id"]]
+        self.assertEqual(len(task.output["stdout"]), rt.OUTPUT)
+        self.assertEqual(task.output["stderr"], "[REDACTED]\n")
+
+    async def test_timeout_cleans_process_group(self):
+        result = await self.fixture(
+            "import os,time; child=os.fork(); "
+            "print(child,flush=True) if child else None; time.sleep(60)",
+            timeout=1,
+        )
+        self.assertEqual(result["state"], "timed_out")
+        child = int(self.runtime.tasks[result["task_id"]].output["stdout"])
+        for _ in range(100):
+            try:
+                state = Path(f"/proc/{child}/stat").read_text().split(") ", 1)[1][0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            await asyncio.sleep(.01)
+        else:
+            self.fail("descendant remains live")
+
+    async def test_capacity_and_cancel(self):
+        code = "import time; time.sleep(60)"
+        first, second = await asyncio.gather(*(
+            self.fixture(code, op="start", request_id=key) for key in ("first", "second")
+        ))
+        with self.assertRaisesRegex(Rejected, "capacity"):
+            await self.runtime.dispatch(action("start", "third"))
+        await asyncio.sleep(.1)
+        result = await self.runtime.dispatch(request("cancel", task_id=first["task_id"]))
+        self.assertEqual(result["state"], "cancelled")
+        await self.runtime.stop()
+        self.assertEqual(self.runtime.tasks[second["task_id"]].state, "cancelled")
+
+    async def test_socket(self):
+        if os.getuid() == 0:
+            self.skipTest("requires non-root Linux runner")
+        for uid in (os.getuid() + 1, os.getuid()):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "ops.sock"
+                server = asyncio.create_task(rt.serve(policy(uid), path))
+                try:
+                    for _ in range(200):
+                        if path.is_socket():
+                            break
+                        await asyncio.sleep(.01)
+                    reader, writer = await asyncio.open_unix_connection(path)
+                    try:
+                        writer.write(json.dumps(request("capabilities")).encode() + b"\n")
+                        await writer.drain()
+                        reply = await reader.readline()
+                        if uid == os.getuid():
+                            self.assertIn("uptime", json.loads(reply)["result"]["actions"])
+                        else:
+                            self.assertEqual(reply, b"")
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+                finally:
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    await server
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

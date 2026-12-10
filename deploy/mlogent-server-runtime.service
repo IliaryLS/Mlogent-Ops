@@ -1,0 +1,42 @@
+[Unit]
+Description=Mlogent read-only host diagnostics runtime
+
+[Service]
+Type=simple
+User=mlogent-ops-runtime
+Group=mlogent-ops-gateway
+RuntimeDirectory=mlogent-server-runtime
+RuntimeDirectoryMode=0750
+UMask=0077
+ExecStart=/opt/mlogent-ops-runtime/venv/bin/python -I -m mlogent_ops.server_runtime --config /etc/mlogent/server-runtime.json --socket /run/mlogent-server-runtime/ops.sock
+KillMode=control-group
+TimeoutStopSec=8
+Restart=no
+TasksMax=24
+MemoryMax=128M
+CPUQuota=50%
+LimitNOFILE=128
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+InaccessiblePaths=-/run/docker.sock -/run/containerd/containerd.sock
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
+
+[Install]
+WantedBy=multi-user.target
