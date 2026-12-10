@@ -20,6 +20,7 @@ payload = sys.stdin.buffer.readline()
 sock = socket.socket(socket.AF_UNIX)
 sock.settimeout(3)
 sock.connect(path)
+sys.stderr.write("CONNECTED")
 sock.sendall(payload)
 reply = bytearray()
 line_ending = bytes((10,))
@@ -188,7 +189,10 @@ def main():
             shutil.which("setpriv"), "--reuid", str(runtime_uid), "--regid", str(gateway_gid),
             "--clear-groups", "/usr/bin/python3", "-c", CLIENT, str(socket_path),
             input=json.dumps(envelope("ops_capabilities")) + "\n",
+            check=False,
         )
+        assert unauthorized.returncode == 0, unauthorized.stderr
+        assert unauthorized.stderr == "CONNECTED", unauthorized.stderr
         assert unauthorized.stdout == "", unauthorized.stdout
 
         nobody = pwd.getpwnam("nobody")
