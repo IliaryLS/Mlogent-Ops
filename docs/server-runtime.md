@@ -51,4 +51,4 @@ action 为 `uptime`、`cpu`、`memory`、`disk`、`processes`、`network`、`ser
 
 ## 验证记录
 
-Windows Python 3.11 的新增参数策略测试通过，Linux 专用用例按平台跳过。完整回归发现 `run_poly_verification_tests.py` 的 `test_following_challenge_pass_failure_limits_and_cleanup` 断言 3 != 1，未修改的 Ops main 上复现。Linux 工作流覆盖真实进程与 UDS；systemd 沙箱和真实 MCP 客户端验收另行执行。
+初始回归在 Ops main 与分支上均复现 PolyAI 测试失败。main 新增了两类建筑事件监听器，旧测试把所有事件当作世界加载。测试夹具现在分别校验世界加载及两个建筑事件的注册幂等性，未修改游戏代码。Linux 工作流覆盖真实进程与 UDS；systemd 沙箱和真实 MCP 客户端验收另行执行。

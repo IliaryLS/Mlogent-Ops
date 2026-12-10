@@ -13,7 +13,7 @@ class PolyVerificationTests(unittest.TestCase):
     def test_following_challenge_pass_failure_limits_and_cleanup(self):
         harness=r"""
 const vm=require('node:vm'),assert=require('node:assert/strict');
-let now=10000,failMenu=false;const menus=[],filters=[],ticks=[],loads=[],kicks=[],shown=[];
+let now=10000,failMenu=false;const menus=[],filters=[],ticks=[],loads=[],kicks=[],shown=[],registeredEvents=[];
 const player=(id,team=1)=>({team:()=>team,con:{hashCode:()=>id,hasConnected:true,isConnected:()=>true},
  sendMessage(){},kick:(reason,duration)=>kicks.push({id,reason,duration})});
 const players=[player(1),player(2),player(3,2)];
@@ -26,9 +26,9 @@ const p={afkStates:{}},ctx={_mcpSnapshotPolicy:p,JavaAdapter:function(t,o){retur
  const expected=Number(match[1])+Number(match[2]);
  assert.equal(a[4][0].filter(x=>Number(x)===expected).length,1);
  assert.ok(a[4][0].every(x=>/^-?\d+$/.test(x)));shown.push(a);}}},
- game:{EventType:{Trigger:{update:'update'},WorldLoadEvent:'load'}}}},
+ game:{EventType:{Trigger:{update:'update'},WorldLoadEvent:'load',BlockBuildEndEvent:'build',BlockDestroyEvent:'destroy'}}}},
  Vars:{netServer:{admins:{addActionFilter:f=>filters.push(f)}}},
- Groups:{player:{size:()=>players.length,index:i=>players[i]}},Events:{run:(e,f)=>ticks.push(f),on:(e,f)=>loads.push(f)}};
+ Groups:{player:{size:()=>players.length,index:i=>players[i]}},Events:{run:(e,f)=>ticks.push(f),on:(e,f)=>{registeredEvents.push(e);if(e==='load')loads.push(f);}}};
 vm.createContext(ctx);const source=JSON.parse(require('node:fs').readFileSync(0,'utf8'));
 vm.runInContext(source,ctx);p.polyEnabled=true;
 ctx.p={packet:'KickCallPacket'};ctx.root={packet:'KickCallPacket'};
@@ -80,6 +80,7 @@ players[0].con.isConnected=()=>false;players.splice(1,1);p.polyTick(now);
 assert.equal(p.polyStates.c2,undefined);
 loads[0]();assert.equal(Object.keys(p.polyTargets).length,0);
 vm.runInContext(source,ctx);assert.equal(filters.length,1);assert.equal(ticks.length,1);assert.equal(menus.length,1);assert.equal(loads.length,1);
+assert.deepEqual(registeredEvents,['load','build','destroy']);
 """
         result=subprocess.run(['node','-e',harness],input=json.dumps(INSTALL_JS),text=True,capture_output=True,timeout=15)
         self.assertEqual(result.returncode,0,result.stdout+result.stderr)

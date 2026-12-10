@@ -139,13 +139,13 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
                         await asyncio.sleep(.01)
                     reader, writer = await asyncio.open_unix_connection(path)
                     try:
-                        writer.write(json.dumps(request("capabilities")).encode() + b"\n")
-                        await writer.drain()
-                        reply = await reader.readline()
                         if uid == os.getuid():
+                            writer.write(json.dumps(request("capabilities")).encode() + b"\n")
+                            await writer.drain()
+                            reply = await asyncio.wait_for(reader.readline(), 3)
                             self.assertIn("uptime", json.loads(reply)["result"]["actions"])
                         else:
-                            self.assertEqual(reply, b"")
+                            self.assertEqual(await asyncio.wait_for(reader.readline(), 3), b"")
                     finally:
                         writer.close()
                         await writer.wait_closed()
