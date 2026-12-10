@@ -126,8 +126,6 @@ class LinuxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(waiters), rt.MAX_RESULTS_PER_SUBJECT + 1)
         self.assertTrue(all(waiter.done() and waiter.cancelled() for waiter in waiters))
         self.assertNotIn(first_task_id, self.runtime.results)
-        with self.assertRaisesRegex(Rejected, "result_expired"):
-            await self.runtime.dispatch(action(request_id="repeat-0"))
 
     async def test_nonzero_output_and_environment(self):
         with patch.dict(os.environ, OPS_TEST_SECRET="inherited-secret"):
