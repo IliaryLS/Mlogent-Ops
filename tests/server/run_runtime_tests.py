@@ -8,6 +8,7 @@ import signal
 import sys
 import tempfile
 import unittest
+import time
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))

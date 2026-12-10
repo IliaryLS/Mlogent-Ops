@@ -387,9 +387,11 @@ async def serve(policy, path):
         server.close()
         await server.wait_closed()
         await runtime.stop()
-        for connection in clients:
-            connection.cancel()
-        await asyncio.wait(clients, timeout=1.0)
+        if clients:
+            connections = list(clients)
+            for connection in connections:
+                connection.cancel()
+            await asyncio.wait(connections, timeout=1.0)
         path.unlink(missing_ok=True)
 
 
