@@ -24,11 +24,14 @@ sys.stderr.write("CONNECTED")
 sock.sendall(payload)
 reply = bytearray()
 line_ending = bytes((10,))
-while not reply.endswith(line_ending):
-    part = sock.recv(65536)
-    if not part:
-        break
-    reply.extend(part)
+try:
+    while not reply.endswith(line_ending):
+        part = sock.recv(65536)
+        if not part:
+            break
+        reply.extend(part)
+except ConnectionError:
+    pass
 sys.stdout.buffer.write(reply)
 """
 
