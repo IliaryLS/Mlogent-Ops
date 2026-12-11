@@ -8,6 +8,7 @@ left unchanged; systemd remains responsible for the existing MemoryMax there.
 
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 
@@ -17,6 +18,15 @@ MEMORY_V1_ROOT = Path("/sys/fs/cgroup/memory")
 CGROUP_V2_ROOT = Path("/sys/fs/cgroup")
 EXPECTED_MEMORY_LIMIT = 134217728
 EXPECTED_MEMSW_LIMIT = 150994944
+SYSTEMD_UNIT = Path("/etc/systemd/system/mlogent-server-runtime.service")
+SYSTEMD_V1_DROPIN = Path(
+    "/etc/systemd/system/mlogent-server-runtime.service.d/20-cgroup-v1-memsw.conf"
+)
+RUNTIME_ROOT = Path("/opt/mlogent-ops-runtime/venv")
+RUNTIME_PYTHON = RUNTIME_ROOT / "bin" / "python"
+RUNTIME_VENV_CONFIG = RUNTIME_ROOT / "pyvenv.cfg"
+RUNTIME_CONFIG = Path("/etc/mlogent/server-runtime.json")
+HELPER_PATH = Path("/usr/libexec/mlogent-ops-cgroup-v1-memsw.py")
 
 
 class LimitError(RuntimeError):
@@ -117,6 +127,98 @@ def _verify_installed_helper():
         raise LimitError("helper must not be group- or world-writable")
 
 
+def _verify_root_controlled_path(path):
+    """Reject writable or non-root-controlled code/config path components."""
+    path = Path(path)
+    if not path.is_absolute():
+        raise LimitError("trusted installation path must be absolute")
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise LimitError("trusted installation path is missing") from exc
+
+    current = path
+    while True:
+        try:
+            metadata = os.lstat(current)
+        except OSError as exc:
+            raise LimitError("cannot inspect trusted installation path") from exc
+        is_link = stat.S_ISLNK(metadata.st_mode)
+        if metadata.st_uid != 0:
+            raise LimitError("installation path and ancestors must be root-owned")
+        if not is_link and stat.S_IMODE(metadata.st_mode) & 0o022:
+            raise LimitError("installation path and ancestors must not be group- or world-writable")
+        if current == path:
+            if not (is_link or stat.S_ISREG(metadata.st_mode) or stat.S_ISDIR(metadata.st_mode)):
+                raise LimitError("trusted installation target has an invalid file type")
+        elif not (is_link or stat.S_ISDIR(metadata.st_mode)):
+            raise LimitError("trusted installation ancestor is not a directory")
+        if current == current.parent:
+            break
+        current = current.parent
+
+    # A root-owned symlink is safe only when its resolved target chain is safe too.
+    if resolved != path:
+        _verify_root_controlled_path(resolved)
+
+
+def _verify_trusted_installation(mode):
+    """Check all code and systemd paths involved before the root helper writes."""
+    try:
+        helper_path = Path(__file__).resolve(strict=True)
+    except OSError as exc:
+        raise LimitError("cannot resolve installed helper path") from exc
+    if helper_path != HELPER_PATH:
+        raise LimitError("helper is not installed at the fixed root-controlled path")
+
+    paths = [
+        HELPER_PATH,
+        Path(sys.executable),
+        SYSTEMD_UNIT,
+        RUNTIME_PYTHON,
+        RUNTIME_VENV_CONFIG,
+        RUNTIME_CONFIG,
+    ]
+    if mode == "v1":
+        paths.append(SYSTEMD_V1_DROPIN)
+    for path in paths:
+        _verify_root_controlled_path(path)
+
+    try:
+        venv = RUNTIME_VENV_CONFIG.read_text(encoding="utf-8")
+        version = re.search(r"(?m)^version\s*=\s*(\d+)\.(\d+)(?:\.|$)", venv)
+        if version is None:
+            raise LimitError("Runtime venv has no valid Python version")
+        runtime_package = (
+            RUNTIME_ROOT / "lib" / f"python{version.group(1)}.{version.group(2)}"
+            / "site-packages" / "mlogent_ops"
+        )
+        for path in (runtime_package / "__init__.py",
+                     runtime_package / "server_runtime.py",
+                     runtime_package / "server_commands.py"):
+            _verify_root_controlled_path(path)
+        # Isolated mode still imports the helper's standard library from sys.path.
+        # Verify every existing import root, including the stdlib zip if present.
+        for entry in sys.path:
+            if entry:
+                import_root = Path(entry)
+                if import_root.exists():
+                    _verify_root_controlled_path(import_root)
+        unit = SYSTEMD_UNIT.read_text(encoding="utf-8")
+        if "ExecStart=/opt/mlogent-ops-runtime/venv/bin/python -I -m mlogent_ops.server_runtime" not in unit:
+            raise LimitError("Runtime unit does not use the root-controlled Python environment")
+        if mode == "v1":
+            dropin = SYSTEMD_V1_DROPIN.read_text(encoding="utf-8")
+            expected = (
+                "ExecStartPre=+/usr/bin/python3 -I "
+                "/usr/libexec/mlogent-ops-cgroup-v1-memsw.py"
+            )
+            if expected not in dropin:
+                raise LimitError("cgroup-v1 drop-in does not invoke the fixed helper")
+    except OSError as exc:
+        raise LimitError("cannot read trusted systemd configuration") from exc
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv:
@@ -125,6 +227,7 @@ def main(argv=None):
     try:
         _verify_installed_helper()
         mode = cgroup_mode(Path("/proc/self/cgroup").read_text(encoding="ascii"))
+        _verify_trusted_installation(mode)
         if mode == "v1":
             cgroup_dir = MEMORY_V1_ROOT / "system.slice" / "mlogent-server-runtime.service"
             apply_v1_memsw_limit(cgroup_dir, os.getpid())

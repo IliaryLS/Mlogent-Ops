@@ -44,7 +44,7 @@ action 为 `uptime`、`cpu`、`memory`、`disk`、`processes`、`network`、`ser
 
 ## 安装与回滚
 
-1. 校验发布包 SHA256。Linux 上创建专用非 root 账户和专用网关组，仅加入明确授权的 MCP 服务账户。运行时账户以该组作为主组。使用 root 持有的版本目录和 Python 3.10+ venv，安装发布包，确保模块在 venv 站点目录内。单元中的 venv 路径可通过安装副本调整。
+1. 校验发布包 SHA256。Linux 上创建专用非 root 账户和专用网关组，仅加入明确授权的 MCP 服务账户。运行时账户以该组作为主组。使用 root 持有的 `/opt/mlogent-ops-runtime/venv` 安装目录和 Python 3.10+ venv，安装发布包。v1 helper 会按该固定路径校验 Runtime 解释器、模块和祖先目录；不要改写 unit 的运行路径或把代码目录交给 Runtime 用户写入。
 2. 从示例安装 root 持有的 `/etc/mlogent/server-runtime.json`，权限 0640，组为网关组。填写实际 MCP UID、主体验证后派生的 ID 和最小动作清单。配置文件不得含凭据。首次验收只启用 uptime/free/df 和经核准的服务状态。日志默认关闭。
 3. 在隔离 Linux 上用 `systemd-analyze verify` 检查安装后的 unit。安装后执行 `systemctl daemon-reload`，授权环境可显式 `systemctl start mlogent-server-runtime`，按需 enable。核对 socket 为 0660 且目录为 0750，核对 cgroup 限制、journal 能力、跨 UID 拒绝。升级替换到新的 root 所有版本目录并重启单一运维单元。
 4. 停用执行 `systemctl disable --now mlogent-server-runtime`，cgroup 和运行目录随服务清理。卸载移除对应 unit、策略与安装版本，执行 daemon-reload。回滚使用先前校验过的版本和匹配配置，或保持服务关闭。MCP 集成开关独立关闭，游戏单位无需操作。
@@ -59,7 +59,7 @@ action 为 `uptime`、`cpu`、`memory`、`disk`、`processes`、`network`、`ser
 ExecStartPre=+/usr/bin/python3 -I /usr/libexec/mlogent-ops-cgroup-v1-memsw.py
 ```
 
-`+` 只用于这个固定的短时 pre-start helper。helper 不接受参数，执行前检查 EUID 为 root、自身为不可由 group/other 写入的 root-owned 普通文件；从 `/proc/self/cgroup` 验证目标是唯一固定服务 `/system.slice/mlogent-server-runtime.service`，并确认 helper PID 确实位于该 cgroup。v1 分支只操作 `/sys/fs/cgroup/memory/system.slice/mlogent-server-runtime.service`，验证 systemd 已先应用 `memory.limit_in_bytes=134217728`，随后设置并回读 `memory.memsw.limit_in_bytes=150994944`。任何缺项、路径不匹配、物理限额不匹配、权限或回读错误都会令 `ExecStartPre` 非零退出，阻止 Runtime 启动。脚本没有通用 unit/path/value/command 参数，也不会调用 shell 或 systemctl。
+`+` 只用于这个固定的短时 pre-start helper。helper 不接受参数，执行前检查 EUID 为 root、自身为不可由 group/other 写入的 root-owned 普通文件；并逐项检查 helper、helper 解释器、Runtime venv 解释器、venv 中的 Runtime 模块、策略配置、systemd unit、v1 drop-in 以及它们全部祖先目录均由 root 控制且没有 group/other 写权限。Runtime 的 Python 版本从 root 控制的 `pyvenv.cfg` 读取，应用导入目录也逐一核验。helper 还验证 unit 和 drop-in 使用固定的 Runtime 和 helper 路径。从 `/proc/self/cgroup` 验证目标是唯一固定服务 `/system.slice/mlogent-server-runtime.service`，并确认 helper PID 确实位于该 cgroup。v1 分支只操作 `/sys/fs/cgroup/memory/system.slice/mlogent-server-runtime.service`，验证 systemd 已先应用 `memory.limit_in_bytes=134217728`，随后设置并回读 `memory.memsw.limit_in_bytes=150994944`。任何缺项、路径不匹配、物理限额不匹配、权限或回读错误都会令 `ExecStartPre` 非零退出，阻止 Runtime 启动。脚本没有通用 unit/path/value/command 参数，也不会调用 shell 或 systemctl。
 
 候选安装方式（当前仅供评审，未在 ECS 安装）：
 
@@ -71,9 +71,16 @@ install -d -o root -g root -m 0755 \
 install -o root -g root -m 0644 deploy/mlogent-server-runtime-cgroup-v1.conf \
   /etc/systemd/system/mlogent-server-runtime.service.d/20-cgroup-v1-memsw.conf
 systemd-analyze verify /etc/systemd/system/mlogent-server-runtime.service
+namei -l /usr/bin/python3 /usr/libexec/mlogent-ops-cgroup-v1-memsw.py \
+  /etc/systemd/system/mlogent-server-runtime.service \
+  /etc/systemd/system/mlogent-server-runtime.service.d/20-cgroup-v1-memsw.conf \
+  /opt/mlogent-ops-runtime/venv/bin/python \
+  /opt/mlogent-ops-runtime/venv/lib/python3.12/site-packages/mlogent_ops/server_runtime.py
+runuser -u mlogent-ops-runtime -- test ! -w /usr/libexec/mlogent-ops-cgroup-v1-memsw.py
+runuser -u mlogent-ops-runtime -- test ! -w /opt/mlogent-ops-runtime/venv/lib/python3.12/site-packages/mlogent_ops/server_runtime.py
 ```
 
-不要在生产执行这些安装命令，除非已有单独变更批准。helper 的发布副本和 unit drop-in 必须由 root 持有；helper 不能对 Runtime user、gateway group 或其他服务账户可写。Runtime 继续使用 unit 中的非 root `User=`、`NoNewPrivileges=yes`、空能力集与 `ProtectControlGroups=yes`，自身不能更改 cgroup。`ExecStartPre=+` 的短时 root 边界需与 helper 及 systemd drop-in 一并评审；不得把 helper 改成通用特权管理器。
+helper 的发布副本、解释器、Runtime venv/导入模块、策略配置、unit、drop-in 及所有祖先目录必须由 root 持有；除 root 外不可写。安装时用 `namei -l` 审查整条路径，并以 Runtime 用户执行 `test ! -w` 检查特权文件和代码；若主机使用 ACL，也要确认没有额外写授权。helper 在每次启动前重复核验这些路径和固定的 ExecStart 配置。Runtime 继续使用 unit 中的非 root `User=`、`NoNewPrivileges=yes`、空能力集与 `ProtectControlGroups=yes`，自身不能更改 cgroup。`ExecStartPre=+` 的短时 root 边界需与 helper 及 systemd drop-in 一并评审；不得把 helper 改成通用特权管理器。
 
 该 drop-in 为 v1 专用。现代 cgroup v2 部署不安装此 drop-in，沿用当前 service unit 的 `MemoryMax=128M`，不增加或更改 `MemorySwapMax`，因而不改变现有 v2 swap 行为。若维护者选择在 v2 主机保留 drop-in，helper 会严格验证相同的 service cgroup 与 `memory.max=134217728`，随后不写任何 cgroup 文件；未验证到现有 memory 上限则失败关闭。
 

@@ -60,6 +60,91 @@ class HelperInstallTrustTests(unittest.TestCase):
             with self.assertRaisesRegex(HELPER.LimitError, "run as root"):
                 HELPER._verify_installed_helper()
 
+    def test_rejects_group_writable_ancestor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "trusted" / "helper.py"
+            target.parent.mkdir()
+            target.write_text("trusted", encoding="utf-8")
+            real_lstat = HELPER.os.lstat
+
+            def lstat(path):
+                path = Path(path)
+                if path == target:
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+                if path == target.parent:
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o775)
+                if path == Path(temporary):
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+                if path == Path(path.anchor):
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+                return real_lstat(path)
+
+            with patch.object(HELPER.os, "lstat", side_effect=lstat):
+                with self.assertRaisesRegex(HELPER.LimitError, "ancestors must not be"):
+                    HELPER._verify_root_controlled_path(target)
+
+    def test_rejects_non_root_owned_ancestor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary) / "trusted" / "helper.py"
+            target.parent.mkdir()
+            target.write_text("trusted", encoding="utf-8")
+            real_lstat = HELPER.os.lstat
+
+            def lstat(path):
+                path = Path(path)
+                if path == target:
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | 0o644)
+                if path == target.parent:
+                    return SimpleNamespace(st_uid=1000, st_mode=stat.S_IFDIR | 0o755)
+                if path == Path(temporary):
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+                if path == Path(path.anchor):
+                    return SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+                return real_lstat(path)
+
+            with patch.object(HELPER.os, "lstat", side_effect=lstat):
+                with self.assertRaisesRegex(HELPER.LimitError, "ancestors must be root-owned"):
+                    HELPER._verify_root_controlled_path(target)
+
+    def test_v1_trusted_paths_cover_helper_interpreters_unit_dropin_and_runtime_imports(self):
+        with patch.object(HELPER, "__file__", str(HELPER.HELPER_PATH)):
+            real_resolve = Path.resolve
+
+            def resolve(path, strict=False):
+                if path == HELPER.HELPER_PATH:
+                    return HELPER.HELPER_PATH
+                return real_resolve(path, strict=strict)
+
+            with patch.object(Path, "resolve", autospec=True, side_effect=resolve):
+                with patch.object(HELPER, "_verify_root_controlled_path") as verify_path:
+                    def read_text(path, *args, **kwargs):
+                        if path == HELPER.RUNTIME_VENV_CONFIG:
+                            return "version = 3.12.1\n"
+                        if path == HELPER.SYSTEMD_UNIT:
+                            return (
+                                "ExecStart=/opt/mlogent-ops-runtime/venv/bin/python -I "
+                                "-m mlogent_ops.server_runtime\n"
+                            )
+                        if path == HELPER.SYSTEMD_V1_DROPIN:
+                            return (
+                                "ExecStartPre=+/usr/bin/python3 -I "
+                                "/usr/libexec/mlogent-ops-cgroup-v1-memsw.py\n"
+                            )
+                        return ""
+
+                    with patch.object(Path, "read_text", autospec=True, side_effect=read_text):
+                        HELPER._verify_trusted_installation("v1")
+        checked = {call.args[0] for call in verify_path.call_args_list}
+        self.assertTrue({
+            HELPER.HELPER_PATH, Path(__import__("sys").executable),
+            HELPER.SYSTEMD_UNIT, HELPER.SYSTEMD_V1_DROPIN,
+            HELPER.RUNTIME_PYTHON, HELPER.RUNTIME_VENV_CONFIG,
+            HELPER.RUNTIME_ROOT / "lib/python3.12/site-packages/mlogent_ops/__init__.py",
+            HELPER.RUNTIME_ROOT / "lib/python3.12/site-packages/mlogent_ops/server_runtime.py",
+            HELPER.RUNTIME_ROOT / "lib/python3.12/site-packages/mlogent_ops/server_commands.py",
+            HELPER.RUNTIME_CONFIG,
+        }.issubset(checked))
+
 
 class LimitApplicationTests(unittest.TestCase):
     def make_v1_cgroup(self, root, pid=1234, memory_limit=134217728,
@@ -94,6 +179,28 @@ class LimitApplicationTests(unittest.TestCase):
             with self.assertRaisesRegex(HELPER.LimitError, "128 MiB memory limit"):
                 HELPER.apply_v1_memsw_limit(cgroup, 1234)
             self.assertEqual(memsw.read_text(encoding="ascii"), before)
+
+    def test_missing_memsw_controller_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup = self.make_v1_cgroup(temporary)
+            (cgroup / "memory.memsw.limit_in_bytes").unlink()
+            with self.assertRaisesRegex(HELPER.LimitError, "controller is unavailable"):
+                HELPER.apply_v1_memsw_limit(cgroup, 1234)
+
+    def test_memsw_write_error_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup = self.make_v1_cgroup(temporary)
+            with patch.object(Path, "write_text", side_effect=OSError("read-only")):
+                with self.assertRaisesRegex(HELPER.LimitError, "cannot set the fixed"):
+                    HELPER.apply_v1_memsw_limit(cgroup, 1234)
+
+    def test_wrong_memsw_readback_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            cgroup = self.make_v1_cgroup(temporary)
+            with patch.object(HELPER, "_read_int", side_effect=(
+                    134217728, 9223372036854771712, 150994943)):
+                with self.assertRaisesRegex(HELPER.LimitError, "readback did not match"):
+                    HELPER.apply_v1_memsw_limit(cgroup, 1234)
 
     def test_requires_helper_pid_in_the_fixed_service_cgroup(self):
         with tempfile.TemporaryDirectory() as temporary:
