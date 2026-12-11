@@ -34,7 +34,7 @@ RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-InaccessiblePaths=-/run/docker.sock -/run/containerd/containerd.sock
+InaccessiblePaths=-/dev/kmsg -/proc/kmsg -/run/docker.sock -/run/containerd/containerd.sock
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 

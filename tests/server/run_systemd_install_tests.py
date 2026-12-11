@@ -131,6 +131,8 @@ def main():
         shutil.copytree(package, site_packages / "mlogent_ops")
 
         source_unit = (ROOT / "deploy/mlogent-server-runtime.service").read_text(encoding="utf-8")
+        if "InaccessiblePaths=-/dev/kmsg -/proc/kmsg " not in source_unit:
+            raise AssertionError("Runtime unit must mask both kernel log interfaces")
         source_unit = source_unit.replace(
             "User=mlogent-ops-runtime", f"User={runtime_user}"
         ).replace(
@@ -184,6 +186,19 @@ def main():
         ).stdout
         assert f"User={runtime_user}" in service_identity, service_identity
         assert f"Group={gateway_group}" in service_identity, service_identity
+        runtime_pid = int(run(
+            "systemctl", "show", f"{unit_name}.service", "--property=MainPID", "--value",
+        ).stdout.strip())
+        for relative_path in ("dev/kmsg", "proc/kmsg"):
+            hidden_path = Path("/proc") / str(runtime_pid) / "root" / relative_path
+            try:
+                hidden_mode = stat.S_IMODE(hidden_path.stat().st_mode)
+            except FileNotFoundError:
+                continue
+            if hidden_mode != 0:
+                raise AssertionError(
+                    f"Runtime namespace exposes {relative_path} with mode {hidden_mode:o}"
+                )
 
         for action in ("uptime", "cpu", "memory", "disk", "processes", "network"):
             reply = rpc(socket_path, gateway_uid, gateway_gid, envelope(

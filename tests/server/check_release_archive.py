@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+import subprocess
 import sys
 import zipfile
 
@@ -18,6 +19,8 @@ def main():
         "mlogent_ops/server_commands.py",
         "mlogent_ops/server_runtime.py",
         "deploy/mlogent-server-runtime.service",
+        "deploy/mlogent-server-runtime-cgroup-v1.conf",
+        "deploy/mlogent-ops-cgroup-v1-memsw.py",
         "deploy/server-runtime.example.json",
         "docs/server-runtime.md",
     )
@@ -30,8 +33,19 @@ def main():
         if package.testzip() is not None:
             raise SystemExit("release archive integrity check failed")
         absent = sorted(set(expected) - set(package.namelist()))
-    if absent:
-        raise SystemExit("release archive is missing: " + ", ".join(absent))
+        if absent:
+            raise SystemExit("release archive is missing: " + ", ".join(absent))
+        reviewed = (
+            "deploy/mlogent-server-runtime-cgroup-v1.conf",
+            "deploy/mlogent-ops-cgroup-v1-memsw.py",
+        )
+        mismatched = []
+        for name in reviewed:
+            source = subprocess.check_output(["git", "show", f"HEAD:{name}"], cwd=ROOT)
+            if package.read(name) != source:
+                mismatched.append(name)
+    if mismatched:
+        raise SystemExit("release archive bytes differ from reviewed HEAD: " + ", ".join(mismatched))
     print(f"Verified {archive.name} for version {__version__}")
 
 
