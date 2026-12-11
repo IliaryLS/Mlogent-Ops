@@ -51,6 +51,8 @@ action 为 `uptime`、`cpu`、`memory`、`disk`、`processes`、`network`、`ser
 
 ## systemd 239 / cgroup v1 memory+swap 兼容
 
+systemd 239 may ignore newer `ProtectKernelLogs=` and `ProtectClock=` settings. The Runtime unit therefore also masks `/dev/kmsg` and `/proc/kmsg` with `InaccessiblePaths=`; the Linux systemd integration test checks those paths from the running service's mount namespace. `ProtectClock=` has no equivalent enforced by this unit on systemd 239, so that kernel-clock protection remains a documented residual difference. The Runtime still runs as a dedicated non-root UID with an empty capability set and `NoNewPrivileges=yes`.
+
 目标 ECS 使用 systemd 239 与 cgroup v1。该环境中的 `MemoryMax=128M` 已实测映射到 `memory.limit_in_bytes=134217728`，但 `MemorySwapMax=` 不会设置 v1 `memory.memsw.limit_in_bytes`。因此，v1 主机需要在 Runtime 接受请求前设置总 memory+swap 上限 `150994944` 字节（144 MiB）。这项总量限制不等同于 cgroup v2 的独立 swap 上限。
 
 `deploy/mlogent-server-runtime-cgroup-v1.conf` 是只为 systemd 239 / v1 主机安装的 service drop-in；它调用 root-owned helper：
