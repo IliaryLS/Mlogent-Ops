@@ -49,6 +49,42 @@ action 为 `uptime`、`cpu`、`memory`、`disk`、`processes`、`network`、`ser
 3. 在隔离 Linux 上用 `systemd-analyze verify` 检查安装后的 unit。安装后执行 `systemctl daemon-reload`，授权环境可显式 `systemctl start mlogent-server-runtime`，按需 enable。核对 socket 为 0660 且目录为 0750，核对 cgroup 限制、journal 能力、跨 UID 拒绝。升级替换到新的 root 所有版本目录并重启单一运维单元。
 4. 停用执行 `systemctl disable --now mlogent-server-runtime`，cgroup 和运行目录随服务清理。卸载移除对应 unit、策略与安装版本，执行 daemon-reload。回滚使用先前校验过的版本和匹配配置，或保持服务关闭。MCP 集成开关独立关闭，游戏单位无需操作。
 
+## systemd 239 / cgroup v1 memory+swap 兼容
+
+目标 ECS 使用 systemd 239 与 cgroup v1。该环境中的 `MemoryMax=128M` 已实测映射到 `memory.limit_in_bytes=134217728`，但 `MemorySwapMax=` 不会设置 v1 `memory.memsw.limit_in_bytes`。因此，v1 主机需要在 Runtime 接受请求前设置总 memory+swap 上限 `150994944` 字节（144 MiB）。这项总量限制不等同于 cgroup v2 的独立 swap 上限。
+
+`deploy/mlogent-server-runtime-cgroup-v1.conf` 是只为 systemd 239 / v1 主机安装的 service drop-in；它调用 root-owned helper：
+
+```ini
+ExecStartPre=+/usr/bin/python3 -I /usr/libexec/mlogent-ops-cgroup-v1-memsw.py
+```
+
+`+` 只用于这个固定的短时 pre-start helper。helper 不接受参数，执行前检查 EUID 为 root、自身为不可由 group/other 写入的 root-owned 普通文件；从 `/proc/self/cgroup` 验证目标是唯一固定服务 `/system.slice/mlogent-server-runtime.service`，并确认 helper PID 确实位于该 cgroup。v1 分支只操作 `/sys/fs/cgroup/memory/system.slice/mlogent-server-runtime.service`，验证 systemd 已先应用 `memory.limit_in_bytes=134217728`，随后设置并回读 `memory.memsw.limit_in_bytes=150994944`。任何缺项、路径不匹配、物理限额不匹配、权限或回读错误都会令 `ExecStartPre` 非零退出，阻止 Runtime 启动。脚本没有通用 unit/path/value/command 参数，也不会调用 shell 或 systemctl。
+
+候选安装方式（当前仅供评审，未在 ECS 安装）：
+
+```sh
+install -o root -g root -m 0644 deploy/mlogent-ops-cgroup-v1-memsw.py \
+  /usr/libexec/mlogent-ops-cgroup-v1-memsw.py
+install -d -o root -g root -m 0755 \
+  /etc/systemd/system/mlogent-server-runtime.service.d
+install -o root -g root -m 0644 deploy/mlogent-server-runtime-cgroup-v1.conf \
+  /etc/systemd/system/mlogent-server-runtime.service.d/20-cgroup-v1-memsw.conf
+systemd-analyze verify /etc/systemd/system/mlogent-server-runtime.service
+```
+
+不要在生产执行这些安装命令，除非已有单独变更批准。helper 的发布副本和 unit drop-in 必须由 root 持有；helper 不能对 Runtime user、gateway group 或其他服务账户可写。Runtime 继续使用 unit 中的非 root `User=`、`NoNewPrivileges=yes`、空能力集与 `ProtectControlGroups=yes`，自身不能更改 cgroup。`ExecStartPre=+` 的短时 root 边界需与 helper 及 systemd drop-in 一并评审；不得把 helper 改成通用特权管理器。
+
+该 drop-in 为 v1 专用。现代 cgroup v2 部署不安装此 drop-in，沿用当前 service unit 的 `MemoryMax=128M`，不增加或更改 `MemorySwapMax`，因而不改变现有 v2 swap 行为。若维护者选择在 v2 主机保留 drop-in，helper 会严格验证相同的 service cgroup 与 `memory.max=134217728`，随后不写任何 cgroup 文件；未验证到现有 memory 上限则失败关闭。
+
+### ECS 受控验证证据与范围
+
+Phase 1.5 的 ECS 实验使用了 `/run` 下临时 unit `codex-ops-phase15-memsw.service`、临时固定 helper 和 UDS readiness probe。`systemd-analyze verify` 通过；pre-start 中确认 memory limit 为 `134217728` 并将 memsw 设置/回读为 `150994944`；Runtime readiness 报告 EUID `65534` 且 cgroup 写入被拒绝。`daemon-reload` 后值未变化；stop/restart 重新应用限制；SIGKILL 异常退出后停止并清理该临时 cgroup。移除 `ExecStartPre=+` 的负向对照写入失败、unit 启动失败且没有 MainPID/socket。实验前后生产 MCP、DP、World 的 PID、活动状态及 memory 限额不变；临时 unit 与 helper 随后清理。
+
+随后在相同目标 ECS 上，又将**本 PR 新增的 helper 源码原样复制到 `/run`**，用 `/run/systemd/system/mlogent-server-runtime.service` 临时单元验证（预检确认正式 unit 为 `not-found`；该单元只运行睡眠探针，不启动 Ops Runtime）。`systemd-analyze verify` 通过；helper 的 root 身份、安装文件属性、固定 cgroup 路径、helper PID membership 及 memory limit 检查均通过；实际写入并回读 memsw 值。非 root 探针 EUID 为 65534，看到两个限额正确，尝试打开 memsw 控制文件写入被 `PermissionError` 拒绝。测试期间 `daemon-reload` 不覆盖 memsw；restart 和 SIGKILL 异常退出后的重启都重新应用限额。移除 `ExecStartPre=+` 的负向对照在 ExecStart 前失败（MainPID=0、无 readiness marker）；恢复后重新启动通过。
+
+验证前后主 MCP、DP MCP 和 World 的 PID、活动状态和各自 memory/memsw 值相同。测试不产生负载、不修改全局 Swap。临时服务停止后精确移除 `/run` 下的 unit/helper/probe 并 daemon-reload；最终正式 unit 为 `not-found`、测试 cgroup 和运行目录均不存在。systemd journal 中的临时单元记录由 journald 按正常保留策略轮转。正式安装前仍须以管理员批准的维护变更部署 helper 与 v1 drop-in；本次没有安装正式 unit/drop-in，也没有启用 Ops Runtime。cgroup v2 部署不应因此启用 v1 drop-in。
+
 ## 验证记录
 
 初始回归在 Ops main 与分支上均复现 PolyAI 测试失败。main 新增了两类建筑事件监听器，旧测试把所有事件当作世界加载。测试夹具现在分别校验世界加载及两个建筑事件的注册幂等性，未修改游戏代码。Ubuntu 工作流执行真实诊断命令、任务上限和重放淘汰、异常脱离进程组的限时清理与 degraded 锁存、终态重复取消与正常退出不发送进程组信号、畸形与超大 UDS 帧，以及强制要求成功的 systemd 安装、命令语义、权限和停用测试。systemd 测试还将一个受控的脱离会话子进程放入临时服务 cgroup，停用后检查该 cgroup 为空。配置上限测试保证 capabilities 响应大小有界。真实 MCP 客户端及生产验收仍需后续授权环境审查。
