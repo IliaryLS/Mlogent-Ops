@@ -1,0 +1,14 @@
+name: Server runtime
+on: [pull_request, push]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 tools/check.py
+      - run: sudo env MLOGENT_OPS_REQUIRE_SYSTEMD=1 /usr/bin/python3 tests/server/run_systemd_install_tests.py
+      - run: python3 tools/build_release.py
+      - run: python3 tests/server/check_release_archive.py

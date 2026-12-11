@@ -5,7 +5,7 @@ import sys
 
 root = Path(__file__).resolve().parents[1]
 failed = []
-for path in sorted((root/'tests/world').glob('run_*_tests.py')):
+for path in sorted((root/'tests').glob('*/run_*_tests.py')):
     result = subprocess.run([sys.executable, str(path)], cwd=root)
     if result.returncode:
         failed.append(path.name)
